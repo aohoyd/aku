@@ -4,6 +4,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/vt"
 )
 
@@ -45,6 +46,10 @@ type Emulator interface {
 	// CursorShape returns the cursor shape requested via DECSCUSR (ESC[ q),
 	// defaulting to CursorShapeBlock.
 	CursorShape() CursorShape
+	// BracketedPasteActive reports whether the program has enabled bracketed-paste
+	// mode (DECSET ?2004). Callers wrap pasted text in ESC[200~…ESC[201~ only when
+	// this is true; otherwise paste is sent raw.
+	BracketedPasteActive() bool
 	// Read drains the terminal's reply stream — responses the emulator generates
 	// to program queries (Device Attributes, Device Status / cursor-position
 	// reports, DECRQM mode reports, etc.). The host MUST forward these back to the
@@ -94,9 +99,10 @@ const (
 // fields. The callbacks fire synchronously inside term.Write, on the same
 // goroutine that feeds bytes and renders, so no locking is needed.
 type vtEmulator struct {
-	term         *vt.Emulator
-	cursorHidden bool
-	cursorShape  CursorShape
+	term           *vt.Emulator
+	cursorHidden   bool
+	cursorShape    CursorShape
+	bracketedPaste bool
 }
 
 // NewEmulator constructs an Emulator backed by x/vt with an initial grid of w
@@ -115,6 +121,13 @@ func NewEmulator(w, h int) Emulator {
 		CursorStyle: func(style vt.CursorStyle, _ bool) {
 			e.cursorShape = mapVTCursorStyle(style)
 		},
+		// Mirror the program's bracketed-paste (DECSET ?2004) state so paste can be
+		// wrapped only when the remote line editor expects the markers. ansi.Mode is
+		// a comparable interface and ModeBracketedPaste is DECMode(2004), so the ==
+		// compare is exact (no collision with ANSIMode(2004)). These fire
+		// synchronously inside term.Write on the UI goroutine, so no locking.
+		EnableMode:  func(m ansi.Mode) { e.setBracketedPaste(m, true) },
+		DisableMode: func(m ansi.Mode) { e.setBracketedPaste(m, false) },
 	})
 	return e
 }
@@ -164,6 +177,17 @@ func (e *vtEmulator) CursorVisible() bool { return !e.cursorHidden }
 
 // CursorShape returns the tracked DECSCUSR shape (block by default).
 func (e *vtEmulator) CursorShape() CursorShape { return e.cursorShape }
+
+// setBracketedPaste flips the tracked ?2004 state when mode is the bracketed-paste
+// mode; other mode changes are ignored.
+func (e *vtEmulator) setBracketedPaste(mode ansi.Mode, on bool) {
+	if mode == ansi.ModeBracketedPaste {
+		e.bracketedPaste = on
+	}
+}
+
+// BracketedPasteActive reports the tracked DECSET ?2004 state (off by default).
+func (e *vtEmulator) BracketedPasteActive() bool { return e.bracketedPaste }
 
 // Read forwards to x/vt's reply reader (the read end of its internal reply
 // pipe). It touches only the pipe, so it is safe to call from a drain goroutine

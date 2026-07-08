@@ -594,6 +594,107 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return app, cmd
 }
 
+// dispatchToActiveOverlay forwards msg to whichever overlay is active, mirrors the
+// close-on-deactivate handling, and reports handled=false when no overlay is active.
+// It is shared by the KeyPressMsg and PasteMsg paths so both feed overlays (and
+// their inner text inputs) identically.
+func (a App) dispatchToActiveOverlay(msg tea.Msg) (App, tea.Cmd, bool) {
+	switch a.activeOverlay {
+	case overlayHelp:
+		updated, cmd := a.helpOverlay.Update(msg)
+		a.helpOverlay = updated
+		if !a.helpOverlay.Active() {
+			a.activeOverlay = overlayNone
+		}
+		return a, cmd, true
+	case overlaySearchBar:
+		updated, cmd := a.searchBar.Update(msg)
+		a.searchBar = updated
+		if !a.searchBar.Active() {
+			a.activeOverlay = overlayNone
+		}
+		return a, cmd, true
+	case overlayPortForward:
+		updated, cmd := a.portForwardOverlay.Update(msg)
+		a.portForwardOverlay = updated
+		if !a.portForwardOverlay.Active() {
+			a.activeOverlay = overlayNone
+		}
+		return a, cmd, true
+	case overlaySetImage:
+		updated, cmd := a.setImageOverlay.Update(msg)
+		a.setImageOverlay = updated
+		if !a.setImageOverlay.Active() {
+			a.activeOverlay = overlayNone
+		}
+		return a, cmd, true
+	case overlayHelmRollback:
+		updated, cmd := a.helmRollbackOverlay.Update(msg)
+		a.helmRollbackOverlay = updated
+		if !a.helmRollbackOverlay.Active() {
+			a.activeOverlay = overlayNone
+		}
+		return a, cmd, true
+	case overlayChartInput:
+		updated, cmd := a.chartInputOverlay.Update(msg)
+		a.chartInputOverlay = updated
+		if !a.chartInputOverlay.Active() {
+			a.activeOverlay = overlayNone
+		}
+		return a, cmd, true
+	case overlayResourcePicker:
+		updated, cmd := a.resourcePicker.Update(msg)
+		a.resourcePicker = updated
+		if !a.resourcePicker.Active() {
+			a.activeOverlay = overlayNone
+		}
+		return a, cmd, true
+	case overlayNsPicker:
+		updated, cmd := a.nsPicker.Update(msg)
+		a.nsPicker = updated
+		if !a.nsPicker.Active() {
+			a.activeOverlay = overlayNone
+		}
+		return a, cmd, true
+	case overlayContextPicker:
+		updated, cmd := a.contextPicker.Update(msg)
+		a.contextPicker = updated
+		if !a.contextPicker.Active() {
+			a.activeOverlay = overlayNone
+		}
+		return a, cmd, true
+	case overlayConfirm:
+		updated, cmd := a.confirmDialog.Update(msg)
+		a.confirmDialog = updated
+		if !a.confirmDialog.Active() {
+			a.activeOverlay = overlayNone
+		}
+		return a, cmd, true
+	case overlayContainerPicker:
+		updated, cmd := a.containerPicker.Update(msg)
+		a.containerPicker = updated
+		if !a.containerPicker.Active() {
+			a.activeOverlay = overlayNone
+		}
+		return a, cmd, true
+	case overlayTimeRange:
+		updated, cmd := a.timeRangePicker.Update(msg)
+		a.timeRangePicker = updated
+		if !a.timeRangePicker.Active() {
+			a.activeOverlay = overlayNone
+		}
+		return a, cmd, true
+	case overlayScale:
+		updated, cmd := a.scaleOverlay.Update(msg)
+		a.scaleOverlay = updated
+		if !a.scaleOverlay.Active() {
+			a.activeOverlay = overlayNone
+		}
+		return a, cmd, true
+	}
+	return a, nil, false
+}
+
 func (a App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -658,100 +759,27 @@ func (a App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Fall through to handleKey → executeCommand for structural panels
 		}
 
-		switch a.activeOverlay {
-		case overlayHelp:
-			updated, cmd := a.helpOverlay.Update(msg)
-			a.helpOverlay = updated
-			if !a.helpOverlay.Active() {
-				a.activeOverlay = overlayNone
-			}
-			return a, cmd
-		case overlaySearchBar:
-			updated, cmd := a.searchBar.Update(msg)
-			a.searchBar = updated
-			if !a.searchBar.Active() {
-				a.activeOverlay = overlayNone
-			}
-			return a, cmd
-		case overlayPortForward:
-			updated, cmd := a.portForwardOverlay.Update(msg)
-			a.portForwardOverlay = updated
-			if !a.portForwardOverlay.Active() {
-				a.activeOverlay = overlayNone
-			}
-			return a, cmd
-		case overlaySetImage:
-			updated, cmd := a.setImageOverlay.Update(msg)
-			a.setImageOverlay = updated
-			if !a.setImageOverlay.Active() {
-				a.activeOverlay = overlayNone
-			}
-			return a, cmd
-		case overlayHelmRollback:
-			updated, cmd := a.helmRollbackOverlay.Update(msg)
-			a.helmRollbackOverlay = updated
-			if !a.helmRollbackOverlay.Active() {
-				a.activeOverlay = overlayNone
-			}
-			return a, cmd
-		case overlayChartInput:
-			updated, cmd := a.chartInputOverlay.Update(msg)
-			a.chartInputOverlay = updated
-			if !a.chartInputOverlay.Active() {
-				a.activeOverlay = overlayNone
-			}
-			return a, cmd
-		case overlayResourcePicker:
-			updated, cmd := a.resourcePicker.Update(msg)
-			a.resourcePicker = updated
-			if !a.resourcePicker.Active() {
-				a.activeOverlay = overlayNone
-			}
-			return a, cmd
-		case overlayNsPicker:
-			updated, cmd := a.nsPicker.Update(msg)
-			a.nsPicker = updated
-			if !a.nsPicker.Active() {
-				a.activeOverlay = overlayNone
-			}
-			return a, cmd
-		case overlayContextPicker:
-			updated, cmd := a.contextPicker.Update(msg)
-			a.contextPicker = updated
-			if !a.contextPicker.Active() {
-				a.activeOverlay = overlayNone
-			}
-			return a, cmd
-		case overlayConfirm:
-			updated, cmd := a.confirmDialog.Update(msg)
-			a.confirmDialog = updated
-			if !a.confirmDialog.Active() {
-				a.activeOverlay = overlayNone
-			}
-			return a, cmd
-		case overlayContainerPicker:
-			updated, cmd := a.containerPicker.Update(msg)
-			a.containerPicker = updated
-			if !a.containerPicker.Active() {
-				a.activeOverlay = overlayNone
-			}
-			return a, cmd
-		case overlayTimeRange:
-			updated, cmd := a.timeRangePicker.Update(msg)
-			a.timeRangePicker = updated
-			if !a.timeRangePicker.Active() {
-				a.activeOverlay = overlayNone
-			}
-			return a, cmd
-		case overlayScale:
-			updated, cmd := a.scaleOverlay.Update(msg)
-			a.scaleOverlay = updated
-			if !a.scaleOverlay.Active() {
-				a.activeOverlay = overlayNone
-			}
-			return a, cmd
+		if app, cmd, ok := a.dispatchToActiveOverlay(msg); ok {
+			return app, cmd
 		}
 		return a.handleKey(msg)
+
+	case tea.PasteMsg:
+		// Bubble Tea v2 delivers a paste as a single PasteMsg (bracketed paste is on
+		// by default), never a stream of KeyPressMsg. Route it: to the active overlay
+		// (whose inner textinput handles PasteMsg natively), else to a focused live
+		// terminal pane's shell, mirroring routeTerminalKey's session write.
+		if app, cmd, ok := a.dispatchToActiveOverlay(msg); ok {
+			return app, cmd
+		}
+		if tp, ok := a.layout.FocusedPane().(*ui.TerminalPane); ok && !tp.Exited() {
+			if b := tp.HandlePaste(msg.Content); b != nil {
+				if sess, ok := a.terminals[tp.ID()]; ok {
+					_, _ = sess.Write(b)
+				}
+			}
+		}
+		return a, nil
 
 	case tea.MouseClickMsg:
 		return a.handleMouseClick(msg)

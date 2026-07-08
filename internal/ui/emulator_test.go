@@ -79,6 +79,27 @@ func TestEmulatorReplyDrainAndClose(t *testing.T) {
 	}
 }
 
+func TestEmulatorBracketedPasteMode(t *testing.T) {
+	e := NewEmulator(20, 5)
+	if e.BracketedPasteActive() {
+		t.Fatal("bracketed paste should be off by default")
+	}
+	// DECSET ?2004 turns it on.
+	if _, err := e.Write([]byte("\x1b[?2004h")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if !e.BracketedPasteActive() {
+		t.Fatal("after ESC[?2004h bracketed paste should be active")
+	}
+	// DECRST ?2004 turns it back off.
+	if _, err := e.Write([]byte("\x1b[?2004l")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if e.BracketedPasteActive() {
+		t.Fatal("after ESC[?2004l bracketed paste should be inactive")
+	}
+}
+
 func TestEmulatorPlainText(t *testing.T) {
 	e := NewEmulator(20, 5)
 	if _, err := e.Write([]byte("hello world")); err != nil {

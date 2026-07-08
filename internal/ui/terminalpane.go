@@ -493,6 +493,25 @@ func (t *TerminalPane) HandleKey(msg tea.KeyPressMsg, prefix string, isCaptured 
 	}
 }
 
+// HandlePaste encodes pasted text for the shell. It returns nil for a dead pane
+// or empty paste. When the remote program has bracketed-paste mode on it wraps the
+// text in ESC[200~…ESC[201~ (so the shell's line editor treats it as one paste and
+// does not auto-execute embedded newlines); otherwise the raw bytes are sent, as if
+// typed. Like HandleKey, any paste snaps the viewport back to the live bottom.
+func (t *TerminalPane) HandlePaste(text string) []byte {
+	if t.exited || text == "" {
+		return nil
+	}
+	t.scrollOffset = 0
+	if t.emu.BracketedPasteActive() {
+		// Strip any embedded end-marker so pasted content can't smuggle the shell
+		// out of paste mode.
+		clean := strings.ReplaceAll(text, "\x1b[201~", "")
+		return []byte("\x1b[200~" + clean + "\x1b[201~")
+	}
+	return []byte(text)
+}
+
 // encodeKey converts a bubbletea v2 key press into the byte sequence a shell
 // expects on its PTY input. It covers the keys an interactive shell needs:
 // printable runes, Ctrl+<letter> control codes, Enter/Tab/Backspace/Esc, the

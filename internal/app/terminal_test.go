@@ -454,6 +454,107 @@ func TestTerminalKeyRoutingTypingSendsBytes(t *testing.T) {
 	}
 }
 
+// TestTerminalPasteForwardsToShell asserts that a tea.PasteMsg, while a live
+// terminal pane is focused and no overlay is open, is forwarded to the session's
+// stdin. With bracketed paste off (the emulator default) the raw content is sent,
+// as if typed.
+func TestTerminalPasteForwardsToShell(t *testing.T) {
+	a := newTestApp()
+	model, _ := a.update(tea.WindowSizeMsg{Width: 100, Height: 40})
+	a = drainModel(t, model)
+
+	fe := newFakeExecutor()
+	fe.readStdin = true
+	sess := openTestTerminal(t, &a, "exec:paste", fe)
+	defer sess.Close()
+	<-fe.streamStarted
+
+	model, _ = a.update(tea.PasteMsg{Content: "ls -la"})
+	a = drainModel(t, model)
+
+	deadline := time.After(2 * time.Second)
+	for {
+		if bytes.Equal(fe.recordedStdin(), []byte("ls -la")) {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("paste not forwarded to shell; got %q", fe.recordedStdin())
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+// TestTerminalPasteBracketedWrapsWhenModeOn asserts the end-to-end bracketed-paste
+// path: when the program has enabled DECSET ?2004 (observed by the pane's emulator
+// from its output), a paste driven through update() reaches the shell wrapped in
+// ESC[200~…ESC[201~.
+func TestTerminalPasteBracketedWrapsWhenModeOn(t *testing.T) {
+	a := newTestApp()
+	model, _ := a.update(tea.WindowSizeMsg{Width: 100, Height: 40})
+	a = drainModel(t, model)
+
+	fe := newFakeExecutor()
+	fe.drainStdin = true
+	sess := openTestTerminal(t, &a, "exec:pastewrap", fe)
+	defer sess.Close()
+	<-fe.streamStarted
+
+	// The program enables bracketed paste via its output stream.
+	tp, found := a.layout.TerminalPaneByID("exec:pastewrap")
+	if !found {
+		t.Fatal("terminal pane not found")
+	}
+	if _, err := tp.Write([]byte("\x1b[?2004h")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	model, _ = a.update(tea.PasteMsg{Content: "x"})
+	a = drainModel(t, model)
+
+	want := []byte("\x1b[200~x\x1b[201~")
+	deadline := time.After(2 * time.Second)
+	for {
+		if bytes.Equal(fe.recordedStdin(), want) {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("bracketed paste not forwarded wrapped; got %q, want %q", fe.recordedStdin(), want)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+// TestOverlayPasteRoutesToOverlayNotShell asserts that when an overlay is open, a
+// tea.PasteMsg is routed to the overlay's text input (mirroring the KeyPressMsg
+// path) and does NOT leak to a focused live terminal's shell.
+func TestOverlayPasteRoutesToOverlayNotShell(t *testing.T) {
+	a := newTestApp()
+	model, _ := a.update(tea.WindowSizeMsg{Width: 100, Height: 40})
+	a = drainModel(t, model)
+
+	fe := newFakeExecutor()
+	fe.readStdin = true
+	sess := openTestTerminal(t, &a, "exec:pasteoverlay", fe)
+	defer sess.Close()
+	<-fe.streamStarted
+
+	// Open the search bar overlay; while it is up, input belongs to the overlay.
+	a.activeOverlay = overlaySearchBar
+	a.searchBar.Open(msgs.SearchModeSearch)
+
+	model, _ = a.update(tea.PasteMsg{Content: "foo"})
+	a = drainModel(t, model)
+
+	if got := fe.recordedStdin(); len(got) != 0 {
+		t.Fatalf("overlay-open: paste leaked to shell: %q", got)
+	}
+	if got := a.searchBar.Value(); got != "foo" {
+		t.Fatalf("overlay did not receive paste: searchBar value = %q, want %q", got, "foo")
+	}
+}
+
 // TestOverlayBypassesTerminalInterception asserts that when an overlay is open
 // (activeOverlay != overlayNone), a printable key while a live terminal pane is
 // focused is NOT intercepted/forwarded to the shell — terminal interception is

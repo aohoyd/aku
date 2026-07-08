@@ -201,6 +201,35 @@ func TestTerminalPane_TypingEncodesPrintable(t *testing.T) {
 	}
 }
 
+func TestTerminalPane_HandlePaste(t *testing.T) {
+	// Bracketed paste off (default): raw bytes, as if typed.
+	p := NewTerminalPane("t", "", 40, 10)
+	p.Focus()
+	if got := p.HandlePaste("abc"); !bytes.Equal(got, []byte("abc")) {
+		t.Fatalf("raw paste = %q, want %q", got, "abc")
+	}
+
+	// Bracketed paste on: wrap in ESC[200~…ESC[201~ and strip any embedded end marker.
+	if _, err := p.Write([]byte("\x1b[?2004h")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if got := p.HandlePaste("a\nb"); !bytes.Equal(got, []byte("\x1b[200~a\nb\x1b[201~")) {
+		t.Fatalf("wrapped paste = %q, want %q", got, "\x1b[200~a\nb\x1b[201~")
+	}
+	if got := p.HandlePaste("x\x1b[201~y"); !bytes.Equal(got, []byte("\x1b[200~xy\x1b[201~")) {
+		t.Fatalf("end-marker not stripped: %q", got)
+	}
+
+	// Empty paste and an exited pane both produce no bytes.
+	if got := p.HandlePaste(""); got != nil {
+		t.Fatalf("empty paste = %q, want nil", got)
+	}
+	p.MarkExited(0)
+	if got := p.HandlePaste("abc"); got != nil {
+		t.Fatalf("exited pane paste = %q, want nil", got)
+	}
+}
+
 func TestTerminalPane_PrefixEntersNavThenFocusRight(t *testing.T) {
 	p := NewTerminalPane("t", "", 40, 10)
 	p.Focus()
