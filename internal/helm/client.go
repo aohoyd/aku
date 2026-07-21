@@ -2,10 +2,12 @@ package helm
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"slices"
 	"time"
 
+	"github.com/aohoyd/aku/internal/editor"
 	"helm.sh/helm/v4/pkg/action"
 	"helm.sh/helm/v4/pkg/kube"
 	releaseiface "helm.sh/helm/v4/pkg/release"
@@ -46,10 +48,19 @@ type Client interface {
 	// returned (equivalent to `helm get values <release>`). When all is
 	// true, the full coalesced set — chart defaults merged with user
 	// overrides — is returned (equivalent to `helm get values <release>
-	// --all`).
-	GetValues(name, namespace string, all bool) (map[string]any, error)
+	// --all`). The Helm SDK has no context-aware get-values action, so
+	// timeout is applied at the transport level and each caller passes the
+	// bound appropriate to its path: the values-edit loop passes
+	// editor.ApplyTimeout (it runs on the tea.Exec-suspended path), while the
+	// async detail fetch passes the user-configured api.timeout_seconds like
+	// every other async fetch.
+	GetValues(name, namespace string, all bool, timeout time.Duration) (map[string]any, error)
 	History(name, namespace string) ([]RevisionInfo, error)
-	Upgrade(name, namespace string, values map[string]any) error
+	// Upgrade re-applies the release's chart with the given values. ctx
+	// bounds the apply itself: the only caller is the values-edit loop,
+	// which runs while the TUI event loop is suspended (tea.Exec) and
+	// passes an editor.ApplyTimeout deadline.
+	Upgrade(ctx context.Context, name, namespace string, values map[string]any) error
 	Rollback(name, namespace string, revision int) error
 	Uninstall(name, namespace string) error
 }
@@ -104,12 +115,28 @@ func newConfigFlags(restConfig *rest.Config, namespace string) *genericclioption
 }
 
 func (c *liveClient) newActionConfig(namespace string) (*action.Configuration, error) {
-	flags := newConfigFlags(c.restConfig, namespace)
+	return newActionConfig(c.restConfig, namespace)
+}
+
+func newActionConfig(restConfig *rest.Config, namespace string) (*action.Configuration, error) {
+	flags := newConfigFlags(restConfig, namespace)
 	cfg := new(action.Configuration)
 	if err := cfg.Init(flags, namespace, ""); err != nil {
 		return nil, fmt.Errorf("helm config: %w", err)
 	}
 	return cfg, nil
+}
+
+// timeoutConfig returns a copy of cfg with a request-level Timeout of d,
+// leaving cfg itself untouched. The Helm SDK has no context-aware get-values
+// action, so GetValues is bounded at the transport level instead. The timeout
+// must live on a copy: the shared config also backs Rollback/Uninstall/
+// ListReleases, whose StatusWatcherStrategy readiness watches would be killed
+// by a request timeout.
+func timeoutConfig(cfg *rest.Config, d time.Duration) *rest.Config {
+	out := rest.CopyConfig(cfg)
+	out.Timeout = d
+	return out
 }
 
 func toRelease(r releaseiface.Releaser) (*release.Release, error) {
@@ -181,8 +208,14 @@ func (c *liveClient) GetRelease(name, namespace string) (*ReleaseInfo, error) {
 	return &info, nil
 }
 
-func (c *liveClient) GetValues(name, namespace string, all bool) (map[string]any, error) {
-	cfg, err := c.newActionConfig(namespace)
+func (c *liveClient) GetValues(name, namespace string, all bool, timeout time.Duration) (map[string]any, error) {
+	// GetValues has no context-aware action, so it is bounded at the transport
+	// level. newConfigFlags' WrapConfigFn returns the stored config verbatim,
+	// so the timeout has to be baked into the config handed to it here — it
+	// cannot be injected later. The bound is the caller's: the edit loop, which
+	// runs on the tea.Exec-suspended path, passes editor.ApplyTimeout; the
+	// async detail fetch passes the configured api.timeout_seconds.
+	cfg, err := newActionConfig(timeoutConfig(c.restConfig, timeout), namespace)
 	if err != nil {
 		return nil, err
 	}
@@ -243,8 +276,35 @@ func (c *liveClient) History(name, namespace string) ([]RevisionInfo, error) {
 	return result, nil
 }
 
-func (c *liveClient) Upgrade(name, namespace string, values map[string]any) error {
-	cfg, err := c.newActionConfig(namespace)
+// newUpgradeAction configures the upgrade used by the values-edit loop. It
+// uses kube.HookOnlyStrategy (helm CLI's no-`--wait` default) rather than
+// StatusWatcherStrategy: the loop runs on the tea.Exec path where the whole
+// TUI is frozen, a readiness watch routinely outlives the editor.ApplyTimeout
+// budget, and a cancelled wait can mark a healthy release failed.
+// Rollback/Uninstall keep StatusWatcherStrategy — their readiness watches
+// must not be bounded.
+func newUpgradeAction(cfg *action.Configuration, namespace string) *action.Upgrade {
+	up := action.NewUpgrade(cfg)
+	up.Namespace = namespace
+	up.ReuseValues = false
+	up.WaitStrategy = kube.HookOnlyStrategy
+	return up
+}
+
+// upgradeRestConfig returns the request-bounded rest config the values-edit
+// upgrade builds its action.Configuration from. Like GetValues, Upgrade runs on
+// the tea.Exec-suspended path where the whole TUI is frozen, so every HTTP call
+// it makes must be bounded: cfg.Init discovery, the pre-upgrade action.Get, the
+// storage-driver reads/writes, and the upgrade round-trips. Baking the timeout
+// into the config is safe here only because Upgrade uses HookOnlyStrategy — no
+// readiness watches to kill; Rollback/Uninstall/ListReleases must NOT get the
+// timeout, since their StatusWatcherStrategy watches would die at the deadline.
+func (c *liveClient) upgradeRestConfig() *rest.Config {
+	return timeoutConfig(c.restConfig, editor.ApplyTimeout)
+}
+
+func (c *liveClient) Upgrade(ctx context.Context, name, namespace string, values map[string]any) error {
+	cfg, err := newActionConfig(c.upgradeRestConfig(), namespace)
 	if err != nil {
 		return err
 	}
@@ -273,11 +333,8 @@ func (c *liveClient) Upgrade(name, namespace string, values map[string]any) erro
 		}
 	}
 
-	upgrade := action.NewUpgrade(cfg)
-	upgrade.Namespace = namespace
-	upgrade.ReuseValues = false
-	upgrade.WaitStrategy = kube.StatusWatcherStrategy
-	if _, err := upgrade.Run(name, ch, values); err != nil {
+	upgrade := newUpgradeAction(cfg, namespace)
+	if _, err := upgrade.RunWithContext(ctx, name, ch, values); err != nil {
 		return fmt.Errorf("helm upgrade: %w", err)
 	}
 	return nil

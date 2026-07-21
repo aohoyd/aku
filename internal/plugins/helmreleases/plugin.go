@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/aohoyd/aku/internal/helm"
 	"github.com/aohoyd/aku/internal/k8s"
@@ -80,30 +81,33 @@ func (p *Plugin) YAML(obj *unstructured.Unstructured) (render.Content, error) {
 // are kept for tests and any caller that has no per-cluster client; app code
 // that knows the pane's cluster should use ValuesWith / ValuesAllWith so a
 // pinned pane reads the RIGHT cluster's release rather than the global one.
-func (p *Plugin) Values(obj *unstructured.Unstructured) (render.Content, error) {
-	return fetchValues(p.helmClient, obj, false)
+// timeout bounds the fetch (transport-level, since the Helm SDK get-values
+// action takes no context) — callers pass the configured api.timeout_seconds.
+func (p *Plugin) Values(obj *unstructured.Unstructured, timeout time.Duration) (render.Content, error) {
+	return fetchValues(p.helmClient, obj, false, timeout)
 }
 
-func (p *Plugin) ValuesAll(obj *unstructured.Unstructured) (render.Content, error) {
-	return fetchValues(p.helmClient, obj, true)
+func (p *Plugin) ValuesAll(obj *unstructured.Unstructured, timeout time.Duration) (render.Content, error) {
+	return fetchValues(p.helmClient, obj, true, timeout)
 }
 
 // ValuesWith / ValuesAllWith fetch using an explicitly supplied helm client.
 // The app passes the focused pane's cluster helm client (helmClientFor) so values
-// are read from the pane's actual cluster, not the baked global one.
-func (p *Plugin) ValuesWith(hc helm.Client, obj *unstructured.Unstructured) (render.Content, error) {
-	return fetchValues(hc, obj, false)
+// are read from the pane's actual cluster, not the baked global one. timeout is
+// the pane's configured api.timeout_seconds — this is a normal async fetch.
+func (p *Plugin) ValuesWith(hc helm.Client, obj *unstructured.Unstructured, timeout time.Duration) (render.Content, error) {
+	return fetchValues(hc, obj, false, timeout)
 }
 
-func (p *Plugin) ValuesAllWith(hc helm.Client, obj *unstructured.Unstructured) (render.Content, error) {
-	return fetchValues(hc, obj, true)
+func (p *Plugin) ValuesAllWith(hc helm.Client, obj *unstructured.Unstructured, timeout time.Duration) (render.Content, error) {
+	return fetchValues(hc, obj, true, timeout)
 }
 
-func fetchValues(hc helm.Client, obj *unstructured.Unstructured, all bool) (render.Content, error) {
+func fetchValues(hc helm.Client, obj *unstructured.Unstructured, all bool, timeout time.Duration) (render.Content, error) {
 	if hc == nil {
 		return render.Content{}, fmt.Errorf("helm client unavailable")
 	}
-	vals, err := hc.GetValues(obj.GetName(), obj.GetNamespace(), all)
+	vals, err := hc.GetValues(obj.GetName(), obj.GetNamespace(), all, timeout)
 	if err != nil {
 		return render.Content{}, err
 	}

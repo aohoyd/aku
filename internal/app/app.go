@@ -1737,17 +1737,20 @@ func (a App) refreshDetailPanelOpts(preserve bool) (App, tea.Cmd) {
 		mode := panel.Mode()
 		selCopy := sel.DeepCopy()
 		// Use the FOCUSED pane's cluster helm client, not the plugin's baked
-		// startup one, so values are read from the pane's own cluster.
+		// startup one, so values are read from the pane's own cluster. This is
+		// an ordinary async fetch, so it honors the configured api.timeout_seconds
+		// like describe/history/log-stream — not the edit loop's fixed bound.
 		hc := a.helmClientFor(a.clusterFor(focused))
+		timeout := a.config.APITimeout()
 		fetchCmd := func() tea.Msg {
 			var (
 				content render.Content
 				err     error
 			)
 			if mode == msgs.DetailValuesAll {
-				content, err = hp.ValuesAllWith(hc, selCopy)
+				content, err = hp.ValuesAllWith(hc, selCopy, timeout)
 			} else {
-				content, err = hp.ValuesWith(hc, selCopy)
+				content, err = hp.ValuesWith(hc, selCopy, timeout)
 			}
 			return msgs.HelmValuesLoadedMsg{
 				ReleaseName: selCopy.GetName(),

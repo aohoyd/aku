@@ -30,7 +30,14 @@ func (h *warningHandler) HandleWarningHeader(_ int, _ string, text string) {
 	ctx := h.context
 	h.mu.Unlock()
 	if send != nil {
-		send(msgs.WarningMsg{Text: text, Context: ctx})
+		// Async, never inline: client-go invokes this handler on the goroutine
+		// that made the API request. During tea.Exec (the editor retry loop)
+		// that goroutine IS the suspended event loop, and Program.Send blocks
+		// on an unbuffered channel until the event loop resumes — a synchronous
+		// send here deadlocks the whole app on any Warning response header
+		// (e.g. an edit with an unknown field: fieldValidation=Warn returns
+		// 200 + Warning). The goroutine parks until the loop drains it.
+		go send(msgs.WarningMsg{Text: text, Context: ctx})
 	}
 }
 

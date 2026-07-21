@@ -1,6 +1,7 @@
 package helmreleases
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ type mockClient struct {
 	values      map[string]any
 	valuesErr   error
 	lastAllFlag bool
+	lastTimeout time.Duration
 }
 
 func (m *mockClient) ListReleases(namespace string) ([]helm.ReleaseInfo, error) {
@@ -37,14 +39,17 @@ func (m *mockClient) GetRelease(name, namespace string) (*helm.ReleaseInfo, erro
 	}
 	return nil, nil
 }
-func (m *mockClient) GetValues(_, _ string, all bool) (map[string]any, error) {
+func (m *mockClient) GetValues(_, _ string, all bool, timeout time.Duration) (map[string]any, error) {
 	m.lastAllFlag = all
+	m.lastTimeout = timeout
 	return m.values, m.valuesErr
 }
 func (m *mockClient) History(_, _ string) ([]helm.RevisionInfo, error) { return nil, nil }
-func (m *mockClient) Upgrade(_, _ string, _ map[string]any) error      { return nil }
-func (m *mockClient) Rollback(_, _ string, _ int) error                { return nil }
-func (m *mockClient) Uninstall(_, _ string) error                      { return nil }
+func (m *mockClient) Upgrade(_ context.Context, _, _ string, _ map[string]any) error {
+	return nil
+}
+func (m *mockClient) Rollback(_, _ string, _ int) error { return nil }
+func (m *mockClient) Uninstall(_, _ string) error       { return nil }
 
 func testRelease() helm.ReleaseInfo {
 	return helm.ReleaseInfo{
@@ -179,15 +184,23 @@ func newReleaseObj(name, namespace string) *unstructured.Unstructured {
 	return obj
 }
 
+// testValuesTimeout is the arbitrary bound the Values-fetch tests pass through
+// the plugin to GetValues; the mock records it so a test can assert the plugin
+// forwards its caller's timeout rather than substituting one of its own.
+const testValuesTimeout = 7 * time.Second
+
 func TestPluginValuesUserNonEmpty(t *testing.T) {
 	mc := &mockClient{values: map[string]any{"replicaCount": 5, "image": "nginx"}}
 	p := newTestPlugin(mc)
-	content, err := p.Values(newReleaseObj("rel", "default"))
+	content, err := p.Values(newReleaseObj("rel", "default"), testValuesTimeout)
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
 	if mc.lastAllFlag {
 		t.Errorf("expected GetValues called with all=false")
+	}
+	if mc.lastTimeout != testValuesTimeout {
+		t.Errorf("expected plugin to forward caller timeout %v to GetValues, got %v", testValuesTimeout, mc.lastTimeout)
 	}
 	if content.Raw == "" {
 		t.Fatal("expected non-empty Raw")
@@ -200,7 +213,7 @@ func TestPluginValuesUserNonEmpty(t *testing.T) {
 func TestPluginValuesAllPropagatesFlag(t *testing.T) {
 	mc := &mockClient{values: map[string]any{"k": "v"}}
 	p := newTestPlugin(mc)
-	if _, err := p.ValuesAll(newReleaseObj("rel", "default")); err != nil {
+	if _, err := p.ValuesAll(newReleaseObj("rel", "default"), testValuesTimeout); err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
 	if !mc.lastAllFlag {
@@ -211,7 +224,7 @@ func TestPluginValuesAllPropagatesFlag(t *testing.T) {
 func TestPluginValuesEmptyUserPlaceholder(t *testing.T) {
 	mc := &mockClient{values: map[string]any{}}
 	p := newTestPlugin(mc)
-	content, err := p.Values(newReleaseObj("rel", "default"))
+	content, err := p.Values(newReleaseObj("rel", "default"), testValuesTimeout)
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
@@ -223,7 +236,7 @@ func TestPluginValuesEmptyUserPlaceholder(t *testing.T) {
 func TestPluginValuesAllEmptyPlaceholder(t *testing.T) {
 	mc := &mockClient{values: map[string]any{}}
 	p := newTestPlugin(mc)
-	content, err := p.ValuesAll(newReleaseObj("rel", "default"))
+	content, err := p.ValuesAll(newReleaseObj("rel", "default"), testValuesTimeout)
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
@@ -234,7 +247,7 @@ func TestPluginValuesAllEmptyPlaceholder(t *testing.T) {
 
 func TestPluginValuesNilHelmClient(t *testing.T) {
 	p := New(nil, nil)
-	_, err := p.Values(newReleaseObj("rel", "default"))
+	_, err := p.Values(newReleaseObj("rel", "default"), testValuesTimeout)
 	if err == nil {
 		t.Fatal("expected error when helmClient is nil")
 	}

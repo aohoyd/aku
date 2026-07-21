@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
+	"github.com/aohoyd/aku/internal/msgs"
 	"k8s.io/client-go/rest"
 )
 
@@ -35,6 +37,44 @@ func TestClientWithNamespace(t *testing.T) {
 	}
 	if updated.WarningHandler != wh {
 		t.Fatal("WarningHandler should be preserved")
+	}
+}
+
+// TestWarningHandlerNeverBlocks locks in the deadlock fix for the edit-retry
+// loop: client-go delivers Warning headers on the goroutine that made the API
+// request, which during tea.Exec is the suspended event loop itself. The
+// handler must return without a receiver on the other end of send — a
+// synchronous send would freeze the whole app on any warning-bearing apply
+// (e.g. an edit with an unknown field under fieldValidation=Warn).
+func TestWarningHandlerNeverBlocks(t *testing.T) {
+	h := &warningHandler{}
+	delivered := make(chan tea.Msg) // unbuffered, no receiver until later
+	h.SetSend(func(m tea.Msg) { delivered <- m })
+
+	returned := make(chan struct{})
+	go func() {
+		h.HandleWarningHeader(299, "", "unknown field \"bogus\"")
+		close(returned)
+	}()
+
+	select {
+	case <-returned: // returned with nobody receiving — non-blocking, as required
+	case <-time.After(2 * time.Second):
+		t.Fatal("HandleWarningHeader blocked on send with no receiver")
+	}
+
+	// The warning must still arrive once the event loop drains again.
+	select {
+	case m := <-delivered:
+		w, ok := m.(msgs.WarningMsg)
+		if !ok {
+			t.Fatalf("expected WarningMsg, got %T", m)
+		}
+		if w.Text != `unknown field "bogus"` {
+			t.Fatalf("unexpected warning text %q", w.Text)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("warning was never delivered")
 	}
 }
 

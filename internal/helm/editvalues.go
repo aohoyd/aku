@@ -1,12 +1,10 @@
 package helm
 
 import (
-	"crypto/sha256"
+	"context"
+	"errors"
 	"fmt"
 	"io"
-	"os"
-	"os/exec"
-	"strings"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/aohoyd/aku/internal/editor"
@@ -38,8 +36,13 @@ func (e *editValuesCommand) SetStdin(r io.Reader)  { e.stdin = r }
 func (e *editValuesCommand) SetStdout(w io.Writer) { e.stdout = w }
 func (e *editValuesCommand) SetStderr(w io.Writer) { e.stderr = w }
 
+// Run fetches the release's user-supplied values and delegates the edit-retry
+// loop to the shared editor.Loop engine, with apply as the per-release hook.
+// Returns nil on success or cancel, error only for unrecoverable failures.
+// Built here, not at construction: bubbletea sets stdio after EditValuesCmd
+// creates the command.
 func (e *editValuesCommand) Run() error {
-	values, err := e.helmClient.GetValues(e.releaseName, e.namespace, false)
+	values, err := e.helmClient.GetValues(e.releaseName, e.namespace, false, editor.ApplyTimeout)
 	if err != nil {
 		return fmt.Errorf("get values: %w", err)
 	}
@@ -48,76 +51,39 @@ func (e *editValuesCommand) Run() error {
 	if err != nil {
 		return fmt.Errorf("marshal values: %w", err)
 	}
-	baseContent := string(yamlBytes)
-	baseHash := sha256.Sum256([]byte(baseContent))
-
-	tmpFile, err := os.CreateTemp("", "ktui-helm-values-*.yaml")
-	if err != nil {
-		return fmt.Errorf("tmpfile: %w", err)
+	loop := &editor.Loop{
+		Stdin:       e.stdin,
+		Stdout:      e.stdout,
+		Stderr:      e.stderr,
+		Initial:     string(yamlBytes),
+		TempPattern: "ktui-helm-values-*.yaml",
+		Apply:       e.apply,
 	}
-	tmpPath := tmpFile.Name()
-	defer os.Remove(tmpPath)
+	return loop.Run()
+}
 
-	if _, err := tmpFile.WriteString(baseContent); err != nil {
-		tmpFile.Close()
-		return fmt.Errorf("write: %w", err)
+// apply parses the edited buffer as a values map and upgrades the release,
+// bounding the API call with editor.ApplyTimeout. On a parse, upgrade, or
+// timeout error the user's edits come back as the retry content.
+func (e *editValuesCommand) apply(cleaned string) (string, error) {
+	var newValues map[string]any
+	if err := sigsyaml.Unmarshal([]byte(cleaned), &newValues); err != nil {
+		return cleaned, err
 	}
-	tmpFile.Close()
 
-	for {
-		editorBin := editor.ResolveEditor()
-		parts := strings.Fields(editorBin)
-		parts = append(parts, tmpPath)
-		cmd := exec.Command(parts[0], parts[1:]...)
-		cmd.Stdin = e.stdin
-		cmd.Stdout = e.stdout
-		cmd.Stderr = e.stderr
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("editor: %w", err)
-		}
-
-		edited, err := os.ReadFile(tmpPath)
-		if err != nil {
-			return fmt.Errorf("read: %w", err)
-		}
-
-		cleaned := editor.StripComments(string(edited))
-		if strings.TrimSpace(cleaned) == "" {
-			return nil // cancelled
-		}
-		cleanedHash := sha256.Sum256([]byte(cleaned))
-		if cleanedHash == baseHash {
-			return nil // unchanged
-		}
-
-		var newValues map[string]any
-		if err := sigsyaml.Unmarshal([]byte(cleaned), &newValues); err != nil {
-			// Parse error: re-open with base content
-			content := editor.FormatErrComment(err) + "\n" + baseContent
-			if writeErr := os.WriteFile(tmpPath, []byte(content), 0600); writeErr != nil {
-				return fmt.Errorf("write retry: %w", writeErr)
-			}
-			continue
-		}
-
-		if err := e.helmClient.Upgrade(e.releaseName, e.namespace, newValues); err != nil {
-			// Re-fetch latest values from the server.
-			freshValues, getErr := e.helmClient.GetValues(e.releaseName, e.namespace, false)
-			if getErr == nil {
-				if freshYAML, marshalErr := marshalValues(freshValues); marshalErr == nil {
-					baseContent = string(freshYAML)
-					baseHash = sha256.Sum256([]byte(baseContent))
-				}
-			}
-			content := editor.FormatErrComment(err) + "\n" + baseContent
-			if writeErr := os.WriteFile(tmpPath, []byte(content), 0600); writeErr != nil {
-				return fmt.Errorf("write retry: %w", writeErr)
-			}
-			continue
-		}
-
-		return nil
+	// The terminal is released to us during exec, so a status line keeps a
+	// slow upgrade from looking like a dead terminal.
+	fmt.Fprintf(e.stdout, "applying %s...\n", e.releaseName)
+	ctx, cancel := context.WithTimeout(context.Background(), editor.ApplyTimeout)
+	defer cancel()
+	err := e.helmClient.Upgrade(ctx, e.releaseName, e.namespace, newValues)
+	if err == nil {
+		return "", nil
 	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		err = fmt.Errorf("request timed out after %s waiting for the API server: %w", editor.ApplyTimeout, err)
+	}
+	return cleaned, err
 }
 
 // EditValuesCmd returns a tea.Cmd that suspends the TUI, opens the release

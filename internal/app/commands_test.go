@@ -7058,14 +7058,16 @@ func (s *uninstallableHelmClient) ListReleases(_ string) ([]helm.ReleaseInfo, er
 func (s *uninstallableHelmClient) GetRelease(_, _ string) (*helm.ReleaseInfo, error) {
 	return nil, nil
 }
-func (s *uninstallableHelmClient) GetValues(_, _ string, _ bool) (map[string]any, error) {
+func (s *uninstallableHelmClient) GetValues(_, _ string, _ bool, _ time.Duration) (map[string]any, error) {
 	return nil, nil
 }
 func (s *uninstallableHelmClient) History(_, _ string) ([]helm.RevisionInfo, error) {
 	return nil, nil
 }
-func (s *uninstallableHelmClient) Upgrade(_, _ string, _ map[string]any) error { return nil }
-func (s *uninstallableHelmClient) Rollback(_, _ string, _ int) error           { return nil }
+func (s *uninstallableHelmClient) Upgrade(_ context.Context, _, _ string, _ map[string]any) error {
+	return nil
+}
+func (s *uninstallableHelmClient) Rollback(_, _ string, _ int) error { return nil }
 func (s *uninstallableHelmClient) Uninstall(name, _ string) error {
 	s.calls = append(s.calls, name)
 	if err, ok := s.failNames[name]; ok {

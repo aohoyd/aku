@@ -3,10 +3,12 @@ package helm
 import (
 	"bytes"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/aohoyd/aku/internal/editor"
 	chart "helm.sh/helm/v4/pkg/chart/v2"
 	"helm.sh/helm/v4/pkg/chart/v2/loader"
 	"helm.sh/helm/v4/pkg/registry"
@@ -68,8 +70,19 @@ func stripOCITag(ref string) string {
 	return "oci://" + base
 }
 
+// ociHTTPClient bounds the OCI registry round-trip performed by loadOCI. Chart
+// pulls run on the tea.Exec values-edit path where the whole TUI is frozen, so
+// an unreachable or slow registry must not hang the app forever.
+// registry.Client.Pull has no context-aware variant in helm v4, so — mirroring
+// timeoutConfig for the apiserver calls — the bound lives on the HTTP client:
+// the ORAS authorizer uses this exact client for every remote request, so its
+// Timeout caps each pull at the same editor.ApplyTimeout budget.
+func ociHTTPClient() *http.Client {
+	return &http.Client{Timeout: editor.ApplyTimeout}
+}
+
 func (r *configChartResolver) loadOCI(ref, version string) (*chart.Chart, error) {
-	client, err := registry.NewClient()
+	client, err := registry.NewClient(registry.ClientOptHTTPClient(ociHTTPClient()))
 	if err != nil {
 		return nil, fmt.Errorf("registry client: %w", err)
 	}

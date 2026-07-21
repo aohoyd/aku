@@ -1,8 +1,10 @@
 package app
 
 import (
+	"context"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -19,28 +21,32 @@ import (
 // the returned tea.Cmd in a goroutine; this stub is safe because tests
 // synchronously execute the cmd and inspect lastCall afterwards.
 type stubHelmClient struct {
-	lastName string
-	lastNs   string
-	lastAll  bool
-	values   map[string]any
-	err      error
+	lastName    string
+	lastNs      string
+	lastAll     bool
+	lastTimeout time.Duration
+	values      map[string]any
+	err         error
 }
 
 func (s *stubHelmClient) ListReleases(_ string) ([]helm.ReleaseInfo, error) { return nil, nil }
 func (s *stubHelmClient) GetRelease(_, _ string) (*helm.ReleaseInfo, error) { return nil, nil }
-func (s *stubHelmClient) GetValues(name, ns string, all bool) (map[string]any, error) {
+func (s *stubHelmClient) GetValues(name, ns string, all bool, timeout time.Duration) (map[string]any, error) {
 	s.lastName = name
 	s.lastNs = ns
 	s.lastAll = all
+	s.lastTimeout = timeout
 	if s.err != nil {
 		return nil, s.err
 	}
 	return s.values, nil
 }
 func (s *stubHelmClient) History(_, _ string) ([]helm.RevisionInfo, error) { return nil, nil }
-func (s *stubHelmClient) Upgrade(_, _ string, _ map[string]any) error      { return nil }
-func (s *stubHelmClient) Rollback(_, _ string, _ int) error                { return nil }
-func (s *stubHelmClient) Uninstall(_, _ string) error                      { return nil }
+func (s *stubHelmClient) Upgrade(_ context.Context, _, _ string, _ map[string]any) error {
+	return nil
+}
+func (s *stubHelmClient) Rollback(_, _ string, _ int) error { return nil }
+func (s *stubHelmClient) Uninstall(_, _ string) error       { return nil }
 
 // setupHelmAppWithRelease prepares an App with a real *helmreleases.Plugin
 // (so the type-cast in refreshDetailPanelOpts succeeds) backed by the supplied
@@ -82,6 +88,11 @@ func TestRefreshDetailPanelOpts_ValuesUserDispatchesFetch(t *testing.T) {
 	}
 	if hc.lastName != "myrelease" || hc.lastNs != "default" || hc.lastAll {
 		t.Errorf("unexpected GetValues args: name=%q ns=%q all=%v", hc.lastName, hc.lastNs, hc.lastAll)
+	}
+	// The async values fetch is a normal async op, so it must be bounded by the
+	// user-configurable api.timeout_seconds — not the edit loop's fixed budget.
+	if want := a.config.APITimeout(); hc.lastTimeout != want {
+		t.Errorf("expected GetValues bounded by configured APITimeout %v, got %v", want, hc.lastTimeout)
 	}
 	if loaded.Mode != msgs.DetailValues {
 		t.Errorf("expected mode DetailValues in msg, got %v", loaded.Mode)

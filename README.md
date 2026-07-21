@@ -42,7 +42,7 @@ A terminal UI for managing Kubernetes clusters, built with [Bubble Tea](https://
 - Scale deployments, statefulsets, and replicasets
 - Rollout restart for deployments, statefulsets, and daemonsets (supports multi-select)
 - Multi-select resources for bulk delete and rollout restart
-- Helm values editing, rollback to any revision, and chart reference updates
+- Helm values editing, rollback to any revision, and chart reference updates — a values save applies immediately without waiting for the rollout to become ready (like `helm upgrade` without `--wait`), so it returns as soon as the upgrade is submitted; check rollout health in the releases or pods views. If a values save times out, wait a moment before retrying — the original upgrade may still be applying in the background, and a second save could race it
 - Save log buffer to file (and optionally open in `$EDITOR`)
 - Copy resource name/YAML or open any pane's buffer in your editor (`c` chord)
 
@@ -172,7 +172,10 @@ contexts:
     - ~/.kube/configs       # recursively scanned for kubeconfig files
     - ~/work/clusters       # contexts found here become switchable
 
-# API timeout for async operations (describe, helm, log stream)
+# API timeout for async operations (describe, helm, log stream).
+# Does not cover editor saves (`e` — resource edit and helm values edit): those
+# run while the TUI is suspended, and each API round-trip is bounded at 10s
+# independent of this setting.
 api:
   timeout_seconds: 5       # default
   heartbeat_seconds: 5     # cluster health check interval (default)

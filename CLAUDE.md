@@ -144,3 +144,53 @@ non-empty and omitted otherwise), `conditions.ready: true`, and top-level
 `ports[]` — so manifest-mode `endpointslice → pods` resolves through the same
 `FindPodsByEndpointSlice` path as a live cluster. The `endpoints` plugin is now a
 plain listable/describable resource with no drilldown.
+
+### Edit-retry-loop invariant
+
+`editor.Loop` (`internal/editor/loop.go`) is the single source of truth for the
+`$EDITOR` retry loop: temp-file lifecycle, editor invocation, `StripComments`,
+cancel-on-empty / cancel-on-unchanged (hash of the last-presented content), and
+error-comment retry rewrites. The cancel hash advances to hash(retry) on every
+error round, so saving a retry buffer unchanged always exits. `k8s.EditCmd`
+(`internal/k8s/edit.go`) and `helm.EditValuesCmd` (`internal/helm/editvalues.go`)
+are the `tea.Cmd` constructors; each builds an `editCommand`/`editValuesCommand`
+whose unexported `apply(cleaned string) (retry string, err error)` method is
+wired in as the loop's per-resource hook (`editor.Loop{Apply: e.apply}`) inside
+its `Run()` — never hand-roll another editor loop. Loops run on the `tea.Exec` path where the Bubble Tea event loop is
+suspended and input is dead, so every API call inside an `Apply` (and the
+pre-loop `GetValues`) MUST be bounded by `editor.ApplyTimeout` (10s). k8s bounds
+each call with per-call `context.WithTimeout`. Helm has no context-aware
+get-values/upgrade action, so it bounds at the transport level: both `GetValues`
+and `Upgrade` build their `action.Configuration` from a request-timeout *copy* of
+the rest config (`timeoutConfig`, reached for the upgrade via
+`upgradeRestConfig()`), so `cfg.Init` discovery, the pre-upgrade `action.Get`, the
+storage-driver reads/writes, and the upgrade round-trips are all capped at 10s;
+the OCI chart resolver adds its own bound via `ociHTTPClient()`
+(`http.Client{Timeout: editor.ApplyTimeout}` on the registry client). `Upgrade`
+additionally passes `ctx` to `RunWithContext` and uses `newUpgradeAction`'s
+`kube.HookOnlyStrategy` (no readiness wait). `Rollback`/`Uninstall` deliberately
+keep `StatusWatcherStrategy` and must NOT get the request-level timeout — a
+request timeout would kill their status watches. CAVEAT (abandon-not-cancel):
+helm v4's `RunWithContext` only races `ctx.Done()` against an upgrade goroutine
+that itself takes no context, so on a timeout the caller gets an error but the
+real upgrade keeps running detached (its result dropped); a user who re-saves
+while the first upgrade is still landing can thus race two concurrent upgrades of
+the same release. The per-HTTP-call transport timeout narrows this window but does
+not close it, and there is no re-entrancy guard — unlike the k8s path, which
+self-heals via a 409 refetch. Error semantics: parse/API/timeout errors preserve
+the user's buffer under the error comment; the k8s 409 branch deliberately
+presents the re-fetched server version instead (a stale resourceVersion can never
+win).
+
+Because `tea.Exec` suspends the event loop, nothing reachable from the exec
+goroutine may call `Program.Send` synchronously — `Send` blocks on an unbuffered
+channel until the loop resumes, so a synchronous send from inside an `Apply`
+self-deadlocks the whole app. The one such path is the client-go warning
+handler: Warning response headers are delivered on the goroutine that made the
+API request, so `warningHandler.HandleWarningHeader` (`internal/k8s/client.go`)
+MUST dispatch its send asynchronously (`go send(...)`). This was the real
+"hangs on incorrect edit" bug: with fieldValidation=Warn (the server default),
+an edit with an unknown field returns 200 *plus a Warning header*, and the
+inline send deadlocked the apply at "applying..." — no request timeout can help
+because the block happens after the HTTP round-trip, inside response
+processing. Guarded by `TestWarningHandlerNeverBlocks`.

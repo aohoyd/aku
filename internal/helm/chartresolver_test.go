@@ -5,7 +5,20 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/aohoyd/aku/internal/editor"
 )
+
+// TestOCIHTTPClientTimeout guards that the OCI registry pull is request-bounded:
+// loadOCI runs on the tea.Exec values-edit path where the TUI is frozen, so an
+// unreachable private registry must fail within the apply budget rather than
+// hang the app. registry.Client.Pull takes no context in helm v4, so the bound
+// lives on the HTTP client the ORAS authorizer uses for every remote request.
+func TestOCIHTTPClientTimeout(t *testing.T) {
+	if got := ociHTTPClient().Timeout; got != editor.ApplyTimeout {
+		t.Fatalf("expected OCI HTTP client Timeout %v, got %v", editor.ApplyTimeout, got)
+	}
+}
 
 func TestConfigChartResolverNoEntry(t *testing.T) {
 	resolver := NewConfigChartResolver(nil)

@@ -1,13 +1,11 @@
 package k8s
 
 import (
+	"cmp"
 	"context"
-	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
-	"os"
-	"os/exec"
-	"strings"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/aohoyd/aku/internal/editor"
@@ -46,110 +44,86 @@ func (e *editCommand) SetStdin(r io.Reader)  { e.stdin = r }
 func (e *editCommand) SetStdout(w io.Writer) { e.stdout = w }
 func (e *editCommand) SetStderr(w io.Writer) { e.stderr = w }
 
-// Run executes the edit loop: marshal -> editor -> apply -> retry on error.
-// Returns nil on success or cancel, error only for unrecoverable failures.
+// Run marshals the resource and delegates the edit-retry loop to the shared
+// editor.Loop engine, with apply as the per-resource hook. Returns nil on
+// success or cancel, error only for unrecoverable failures. Built here, not
+// at construction: bubbletea sets stdio after EditCmd creates the command.
 func (e *editCommand) Run() error {
 	yamlBytes, err := marshalForEdit(e.obj)
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
 	}
-	baseContent := string(yamlBytes)
-	baseHash := sha256.Sum256([]byte(baseContent))
-
-	tmpFile, err := os.CreateTemp("", "ktui-edit-*.yaml")
-	if err != nil {
-		return fmt.Errorf("tmpfile: %w", err)
+	loop := &editor.Loop{
+		Stdin:   e.stdin,
+		Stdout:  e.stdout,
+		Stderr:  e.stderr,
+		Initial: string(yamlBytes),
+		Apply:   e.apply,
 	}
-	tmpPath := tmpFile.Name()
-	defer os.Remove(tmpPath)
+	return loop.Run()
+}
 
-	if _, err := tmpFile.WriteString(baseContent); err != nil {
-		tmpFile.Close()
-		return fmt.Errorf("write: %w", err)
+// apply parses the edited buffer and updates the resource, bounding every API
+// call with editor.ApplyTimeout. On a parse or generic API error the user's
+// edits come back as the retry content; on conflict the latest server version
+// does instead — the stale resourceVersion in the buffer can never win.
+func (e *editCommand) apply(cleaned string) (string, error) {
+	var newObj unstructured.Unstructured
+	if err := sigsyaml.Unmarshal([]byte(cleaned), &newObj.Object); err != nil {
+		return cleaned, err
 	}
-	tmpFile.Close()
 
-	// Build resource interface for re-fetching on conflict.
-	var fetchRes dynamic.ResourceInterface
+	var res dynamic.ResourceInterface
 	if e.clusterScoped {
-		fetchRes = e.dynClient.Resource(e.gvr)
+		res = e.dynClient.Resource(e.gvr)
 	} else {
-		fetchRes = e.dynClient.Resource(e.gvr).Namespace(e.obj.GetNamespace())
+		ns := cmp.Or(newObj.GetNamespace(), e.obj.GetNamespace())
+		res = e.dynClient.Resource(e.gvr).Namespace(ns)
 	}
 
-	for {
-		// Open editor
-		editorBin := editor.ResolveEditor()
-		parts := strings.Fields(editorBin)
-		parts = append(parts, tmpPath)
-		cmd := exec.Command(parts[0], parts[1:]...)
-		cmd.Stdin = e.stdin
-		cmd.Stdout = e.stdout
-		cmd.Stderr = e.stderr
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("editor: %w", err)
-		}
-
-		// Read edited content
-		edited, err := os.ReadFile(tmpPath)
-		if err != nil {
-			return fmt.Errorf("read: %w", err)
-		}
-
-		// Strip comments and check for cancel
-		cleaned := editor.StripComments(string(edited))
-		if strings.TrimSpace(cleaned) == "" {
-			return nil // cancelled: empty
-		}
-		cleanedHash := sha256.Sum256([]byte(cleaned))
-		if cleanedHash == baseHash {
-			return nil // cancelled: unchanged from base
-		}
-
-		// Parse YAML
-		var newObj unstructured.Unstructured
-		if err := sigsyaml.Unmarshal([]byte(cleaned), &newObj.Object); err != nil {
-			// Parse error: prepend error and re-open with base content
-			content := editor.FormatErrComment(err) + "\n" + baseContent
-			if writeErr := os.WriteFile(tmpPath, []byte(content), 0600); writeErr != nil {
-				return fmt.Errorf("write retry: %w", writeErr)
-			}
-			continue
-		}
-
-		// Apply update
-		var res dynamic.ResourceInterface
-		if e.clusterScoped {
-			res = e.dynClient.Resource(e.gvr)
-		} else {
-			ns := newObj.GetNamespace()
-			if ns == "" {
-				ns = e.obj.GetNamespace()
-			}
-			res = e.dynClient.Resource(e.gvr).Namespace(ns)
-		}
-
-		if _, err := res.Update(context.Background(), &newObj, metav1.UpdateOptions{}); err != nil {
-			// On conflict, re-fetch the latest version from the server.
-			if apierrors.IsConflict(err) {
-				latest, getErr := fetchRes.Get(context.Background(), e.obj.GetName(), metav1.GetOptions{})
-				if getErr == nil {
-					if freshYAML, marshalErr := marshalForEdit(latest); marshalErr == nil {
-						baseContent = string(freshYAML)
-						baseHash = sha256.Sum256([]byte(baseContent))
-					}
-				}
-			}
-			// API error: prepend error and re-open with base content
-			content := editor.FormatErrComment(err) + "\n" + baseContent
-			if writeErr := os.WriteFile(tmpPath, []byte(content), 0600); writeErr != nil {
-				return fmt.Errorf("write retry: %w", writeErr)
-			}
-			continue
-		}
-
-		return nil // success
+	// The terminal is released to us during exec, so a status line keeps a
+	// slow apply from looking like a dead terminal.
+	fmt.Fprintf(e.stdout, "applying %s...\n", newObj.GetName())
+	ctx, cancel := context.WithTimeout(context.Background(), editor.ApplyTimeout)
+	defer cancel()
+	_, err := res.Update(ctx, &newObj, metav1.UpdateOptions{})
+	if err == nil {
+		return "", nil
 	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		err = fmt.Errorf("request timed out after %s waiting for the API server: %w", editor.ApplyTimeout, err)
+	}
+	if apierrors.IsConflict(err) {
+		if freshYAML, ok := e.refetchLatest(); ok {
+			return freshYAML, err
+		}
+	}
+	return cleaned, err
+}
+
+// refetchLatest re-reads the current server version after a 409 conflict and
+// returns it as clean YAML, so the retry buffer presents the value the stale
+// resourceVersion in the user's buffer lost to. ok is false when the fetch or
+// marshal fails, in which case the caller falls back to the user's buffer. Like
+// apply's Update, the Get is bounded by editor.ApplyTimeout.
+func (e *editCommand) refetchLatest() (string, bool) {
+	var res dynamic.ResourceInterface
+	if e.clusterScoped {
+		res = e.dynClient.Resource(e.gvr)
+	} else {
+		res = e.dynClient.Resource(e.gvr).Namespace(e.obj.GetNamespace())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), editor.ApplyTimeout)
+	defer cancel()
+	latest, err := res.Get(ctx, e.obj.GetName(), metav1.GetOptions{})
+	if err != nil {
+		return "", false
+	}
+	freshYAML, err := marshalForEdit(latest)
+	if err != nil {
+		return "", false
+	}
+	return string(freshYAML), true
 }
 
 // EditCmd returns a tea.Cmd that suspends the TUI and opens the resource
