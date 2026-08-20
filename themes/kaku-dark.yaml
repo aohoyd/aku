@@ -31,7 +31,7 @@ syntax:
   string: "#58D8AD"
   number: "#D383DA"
   bool: "#8E6AD9"
-  null: "#6D6D6D"
+  "null": "#6D6D6D"
   marker: "#3D375E"
   value: "#D5D4D6"
 search:

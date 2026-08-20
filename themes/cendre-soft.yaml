@@ -1,0 +1,47 @@
+# Cendre Soft theme for aku.
+# Ported from the Cendre Zed theme (github.com/Aejkatappaja/cendre,
+# extras/zed/themes/cendre-soft.json): warm ash #231f1d canvas, cream text,
+# soft salmon/apricot accents.
+# Install:
+#   mkdir -p ~/.config/aku/themes/
+#   cp themes/cendre-soft.yaml ~/.config/aku/themes/
+# then set
+#   theme: cendre-soft
+# in ~/.config/aku/config.yaml.
+ui:
+  background: "#231F1D"      # cendre canvas
+  foreground: "#E6D5C2"      # cream body text
+  accent: "#EA9875"          # salmon — focused border, selection bg (border.focused)
+  muted: "#A09384"           # warm grey — unfocused border, help text (text.muted)
+  highlight: "#FCBA81"       # apricot — titles, keys, table header, cursor
+  text_on_accent: "#231F1D"  # canvas text on salmon
+  text_on_status: "#231F1D"  # canvas text on red/yellow status backgrounds
+  error: "#D25780"
+  warning: "#F4A21C"
+  subtle: "#554C48"          # invisible/indent-guide tone — markers, connectors
+  prompt: "#A09384"
+  selection: "#FCBA81"       # multi-select marker
+  context_online: "#99AF6B"
+  context_offline: "#D25780"
+status:
+  running: "#99AF6B"
+  succeeded: "#A09384"
+  pending: "#F4A21C"
+  failed: "#D25780"
+syntax:
+  key: "#EA9875"             # cendre property/attribute
+  string: "#99AF6B"
+  number: "#4E89A2"
+  bool: "#D1766E"
+  "null": "#73665B"          # comment tone (quoted — a bare null key is YAML nil)
+  marker: "#554C48"
+  value: "#E6D5C2"
+search:
+  match: "#FCBA81"
+  selected: "#EA9875"
+  fg: "#231F1D"
+log:
+  timestamp: "#EA9875"
+  time: "#4E89A2"
+  timezone: "#73665B"
+  ip: "#58BDFF"

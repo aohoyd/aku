@@ -30,7 +30,7 @@ syntax:
   string: "#55FF55"
   number: "#FF55FF"
   bool: "#FFFF55"
-  null: "#AAAAAA"
+  "null": "#AAAAAA"
   marker: "#5555FF"
   value: "#FFFFFF"
 search:
