@@ -24,7 +24,40 @@ func IndexByName(objs []*unstructured.Unstructured) map[string]*unstructured.Uns
 // (with raw fallback on decode error). When a key appears in both, `.data`
 // wins. Returns nil when neither field has any entries.
 func ConfigMapData(obj *unstructured.Unstructured) map[string]string {
-	return mergeData(obj, false)
+	data, _ := mergeData(obj, false)
+	return data
+}
+
+// ConfigMapTextData returns ONLY the `.data` map of an unstructured ConfigMap,
+// verbatim and without `.binaryData` merged in, plus a bool reporting whether
+// `.data` was READABLE at all. Returns (nil, true) when `.data` simply has no
+// entries.
+//
+// It exists for one question ConfigMapData cannot answer: whether a
+// configMapKeyRef resolves. The kubelet sources environment variables from
+// `.data` alone, so a configMapKeyRef naming a `.binaryData` key genuinely
+// fails at runtime — and ConfigMapData, which merges both fields for the
+// describe views, would report that key as present and hide a real breakage.
+// Everything that renders a ConfigMap's contents wants the merged view and must
+// keep using ConfigMapData; only key-existence checks for env references want
+// this one, which is also the only reason it carries the readability bit and
+// ConfigMapData does not.
+//
+// That bit is the whole difference between the two. A `.data` that is not a
+// string map decodes to an EMPTY map, which is indistinguishable from a ConfigMap
+// with no keys — so a key-existence check would report every referenced key as
+// missing on a malformed object, which is exactly the fabricated-finding
+// direction workload.RefExists' coverage tri-state exists to avoid. `false` means
+// "cannot answer"; the caller must stay silent rather than report.
+func ConfigMapTextData(obj *unstructured.Unstructured) (map[string]string, bool) {
+	data, _, err := unstructured.NestedStringMap(obj.Object, "data")
+	if err != nil {
+		return nil, false
+	}
+	if len(data) == 0 {
+		return nil, true
+	}
+	return data, true
 }
 
 // SecretData returns the data map from an unstructured Secret. Both `.data` and
@@ -32,6 +65,19 @@ func ConfigMapData(obj *unstructured.Unstructured) map[string]string {
 // When a key appears in both, `.data` wins. Returns nil when neither field has
 // any entries.
 func SecretData(obj *unstructured.Unstructured) map[string]string {
+	data, _ := mergeData(obj, true)
+	return data
+}
+
+// SecretTextData is SecretData plus the readability bit ConfigMapTextData
+// carries, and for the same reason: a key-existence check must be able to tell an
+// unreadable `.data`/`.binaryData` from an absent key, or a malformed Secret
+// fabricates a MissingSecretKey finding per reference into it.
+//
+// Unlike the ConfigMap pair the DATA is identical to SecretData's — a Secret has
+// no `.binaryData` in the API, so there is nothing for the env path to exclude —
+// and only the second return value is new.
+func SecretTextData(obj *unstructured.Unstructured) (map[string]string, bool) {
 	return mergeData(obj, true)
 }
 
@@ -40,11 +86,16 @@ func SecretData(obj *unstructured.Unstructured) map[string]string {
 // `.data` values are decoded only when decodeData is true (Secrets). Decode
 // errors fall back to the raw value. `.data` keys take precedence over
 // `.binaryData` keys. Returns nil when there are no entries.
-func mergeData(obj *unstructured.Unstructured, decodeData bool) map[string]string {
-	data, _, _ := unstructured.NestedStringMap(obj.Object, "data")
-	binary, _, _ := unstructured.NestedStringMap(obj.Object, "binaryData")
+//
+// The bool reports whether BOTH fields decoded as string maps. Callers that only
+// render the contents ignore it — half a malformed object is still worth showing
+// — while key-existence checks must treat false as "cannot answer".
+func mergeData(obj *unstructured.Unstructured, decodeData bool) (map[string]string, bool) {
+	data, _, dataErr := unstructured.NestedStringMap(obj.Object, "data")
+	binary, _, binaryErr := unstructured.NestedStringMap(obj.Object, "binaryData")
+	readable := dataErr == nil && binaryErr == nil
 	if len(data) == 0 && len(binary) == 0 {
-		return nil
+		return nil, readable
 	}
 	out := make(map[string]string, len(data)+len(binary))
 	for k, v := range binary {
@@ -56,7 +107,7 @@ func mergeData(obj *unstructured.Unstructured, decodeData bool) map[string]strin
 		}
 		out[k] = v
 	}
-	return out
+	return out, readable
 }
 
 // decodeBase64 returns the base64-decoded value, or the raw value on error.

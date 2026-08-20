@@ -440,6 +440,208 @@ func TestDeploymentRowHealth(t *testing.T) {
 	}
 }
 
+// deploymentHealthFixture is one row of the
+// RowHealth/HealthReason/HealthCategory truth table. There is no wantCategory
+// field: every non-Healthy Deployment is CategoryWorkloadDegraded regardless of
+// which verdict RowHealth reached, so wantHealth alone determines it and a
+// per-fixture column would just restate that.
+type deploymentHealthFixture struct {
+	name       string
+	obj        *unstructured.Unstructured
+	wantHealth plugin.Health
+	wantReason string
+}
+
+// deploymentHealthFixtures is shared by the health, reason and biconditional
+// tests so all three provably run over the same inputs — the biconditional is
+// only meaningful over fixtures whose health *and* reason are independently
+// asserted.
+var deploymentHealthFixtures = []deploymentHealthFixture{
+	{
+		// The condition's own reason is the most specific thing available, so it
+		// wins over any replica count.
+		name: "available false with reason",
+		obj: healthDeployment(3, map[string]any{
+			"readyReplicas": int64(1),
+			"conditions":    []any{condition("Available", "False", "MinimumReplicasUnavailable")},
+		}),
+		wantHealth: plugin.Error,
+		wantReason: "MinimumReplicasUnavailable",
+	},
+	{
+		// An Error row with a blank REASON cell would violate the biconditional,
+		// so a reasonless Available=False still has to name something.
+		name: "available false without reason",
+		obj: healthDeployment(3, map[string]any{
+			"readyReplicas": int64(3),
+			"conditions":    []any{condition("Available", "False", "")},
+		}),
+		wantHealth: plugin.Error,
+		wantReason: "Unavailable",
+	},
+	{
+		name: "progress deadline exceeded",
+		obj: healthDeployment(3, map[string]any{
+			"readyReplicas": int64(1),
+			"conditions":    []any{condition("Progressing", "False", "ProgressDeadlineExceeded")},
+		}),
+		wantHealth: plugin.Error,
+		wantReason: "ProgressDeadlineExceeded",
+	},
+	{
+		// No failure condition, just a shortfall: WorkloadHealth calls that
+		// transitional, and the counts are the only honest reason.
+		name: "replica shortfall",
+		obj: healthDeployment(5, map[string]any{
+			"readyReplicas": int64(2),
+			"conditions": []any{
+				condition("Available", "True", "MinimumReplicasAvailable"),
+				condition("Progressing", "True", "NewReplicaSetAvailable"),
+			},
+		}),
+		wantHealth: plugin.Warning,
+		wantReason: "2/5 ready",
+	},
+	{
+		// status.readyReplicas is omitted entirely, not zeroed — the shape a
+		// Deployment reports before any pod becomes ready.
+		name:       "ready replicas absent",
+		obj:        healthDeployment(3, map[string]any{}),
+		wantHealth: plugin.Warning,
+		wantReason: "0/3 ready",
+	},
+	{
+		// WorkloadHealth calls desired 0 Healthy, so a deliberately scaled-down
+		// Deployment must not report a reason either.
+		name:       "scaled to zero",
+		obj:        healthDeployment(0, map[string]any{}),
+		wantHealth: plugin.Healthy,
+		wantReason: "",
+	},
+	{
+		name: "fully ready",
+		obj: healthDeployment(3, map[string]any{
+			"readyReplicas": int64(3),
+			"conditions":    []any{condition("Available", "True", "MinimumReplicasAvailable")},
+		}),
+		wantHealth: plugin.Healthy,
+		wantReason: "",
+	},
+	{
+		// No status at all: the condition walk and both count reads must survive
+		// the missing field rather than panic.
+		name:       "missing status",
+		obj:        healthDeployment(2, nil),
+		wantHealth: plugin.Warning,
+		wantReason: "0/2 ready",
+	},
+}
+
+func TestDeploymentRowHealthFixtures(t *testing.T) {
+	p := New().(*Plugin)
+	for _, tc := range deploymentHealthFixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := p.RowHealth(tc.obj); got != tc.wantHealth {
+				t.Errorf("RowHealth = %v, want %v", got, tc.wantHealth)
+			}
+		})
+	}
+}
+
+func TestDeploymentHealthReason(t *testing.T) {
+	p := New().(*Plugin)
+	for _, tc := range deploymentHealthFixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := p.HealthReason(tc.obj); got != tc.wantReason {
+				t.Errorf("HealthReason = %q, want %q", got, tc.wantReason)
+			}
+		})
+	}
+}
+
+// TestDeploymentHealthBiconditional pins the contract the issues queue rests on:
+// RowHealth != Healthy exactly when HealthReason != "". A drift here ships as a
+// blank REASON cell or a broken Deployment silently missing from the queue.
+func TestDeploymentHealthBiconditional(t *testing.T) {
+	p := New().(*Plugin)
+	for _, tc := range deploymentHealthFixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			unhealthy := p.RowHealth(tc.obj) != plugin.Healthy
+			hasReason := p.HealthReason(tc.obj) != ""
+			if unhealthy != hasReason {
+				t.Errorf("biconditional violated: RowHealth != Healthy is %v but HealthReason != \"\" is %v",
+					unhealthy, hasReason)
+			}
+		})
+	}
+}
+
+// TestDeploymentHealthCategory asserts the classification over the very same
+// fixtures RowHealth and HealthReason run on, so the three provably agree on
+// identical inputs. A Deployment's only failure mode as far as the queue is
+// concerned is "short of what it should be running", whether that arrives as an
+// explicit Available=False condition or as a bare replica shortfall — the pod
+// underneath carries the specific cause on its own row.
+func TestDeploymentHealthCategory(t *testing.T) {
+	p := New().(*Plugin)
+	for _, tc := range deploymentHealthFixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			want := plugin.CategoryWorkloadDegraded
+			if tc.wantHealth == plugin.Healthy {
+				want = ""
+			}
+			if got := p.HealthCategory(tc.obj); got != want {
+				t.Errorf("HealthCategory = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// TestDeploymentHealthCategoryBiconditional pins the second half of the
+// triple's contract: RowHealth != Healthy exactly when HealthCategory != "".
+// "" means healthy, so a degraded Deployment returning it would vanish from the
+// issues queue rather than land under CategoryUnknown.
+func TestDeploymentHealthCategoryBiconditional(t *testing.T) {
+	p := New().(*Plugin)
+	for _, tc := range deploymentHealthFixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			unhealthy := p.RowHealth(tc.obj) != plugin.Healthy
+			hasCategory := p.HealthCategory(tc.obj) != ""
+			if unhealthy != hasCategory {
+				t.Errorf("biconditional violated: RowHealth != Healthy is %v but HealthCategory != \"\" is %v",
+					unhealthy, hasCategory)
+			}
+		})
+	}
+}
+
+// healthDeployment builds a Deployment fixture with spec.replicas set and the
+// given status map attached verbatim, so each fixture controls exactly which
+// status fields exist. A nil status omits status entirely.
+func healthDeployment(desired int64, status map[string]any) *unstructured.Unstructured {
+	obj := map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": "api", "namespace": "default"},
+		"spec":       map[string]any{"replicas": desired},
+	}
+	if status != nil {
+		obj["status"] = status
+	}
+	return &unstructured.Unstructured{Object: obj}
+}
+
+// condition builds one status.conditions entry. An empty reason omits the field,
+// so the reasonless Available=False fixture is genuinely missing it rather than
+// carrying an empty string.
+func condition(condType, status, reason string) map[string]any {
+	cond := map[string]any{"type": condType, "status": status}
+	if reason != "" {
+		cond["reason"] = reason
+	}
+	return cond
+}
+
 func makeHealthDeployment(desired, ready int64, conditions []any, noStatus bool) *unstructured.Unstructured {
 	obj := &unstructured.Unstructured{
 		Object: map[string]any{

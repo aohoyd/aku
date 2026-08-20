@@ -104,6 +104,21 @@ func (p *Plugin) DrillUp(cl plugin.Cluster, obj *unstructured.Unstructured) (plu
 	return workload.FindParentByOwnerRef(cl, obj)
 }
 
+var _ plugin.Detector = (*Plugin)(nil)
+
+// Detect implements plugin.Detector, reporting the objects the pod's spec names
+// that do not exist — imagePullSecrets, ConfigMaps, Secrets, PVCs and the
+// ServiceAccount. These are invisible to RowHealth by construction: a dangling
+// reference lives in the spec and a pod at full health can carry one for weeks
+// until it next restarts.
+//
+// It APPENDS to the health path rather than replacing it (see plugin.Detector),
+// and returns reference findings ONLY: re-deriving crashloop or ImagePullBackOff
+// here would show those incidents twice, once from each source.
+func (p *Plugin) Detect(cl plugin.Cluster, obj *unstructured.Unstructured) []plugin.Finding {
+	return workload.MissingRefs(cl, obj)
+}
+
 // GoToNode implements plugin.NodeLinker. It resolves the Node a pod is scheduled
 // onto via the shared spec.nodeName helper.
 func (p *Plugin) GoToNode(cl plugin.Cluster, obj *unstructured.Unstructured) (plugin.ResourcePlugin, *unstructured.Unstructured) {

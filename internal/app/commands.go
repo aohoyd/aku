@@ -356,8 +356,11 @@ func (a App) executeCommand(command string) (tea.Model, tea.Cmd) {
 
 	case command == "focus-right":
 		if a.layout.Orientation() == layout.OrientationVertical {
-			// Vertical: right = FocusDetails (focus-panel behavior)
-			if a.layout.FocusedSplit() != nil && a.layout.FocusedResources() && a.layout.RightPanelVisible() {
+			// Vertical: right = FocusDetails (focus-panel behavior).
+			// FocusedPane, not FocusedSplit: a terminal split must be able to hand
+			// input to the detail panel too (reconcileFocus blurs it), matching the
+			// mouse path, which focuses the panel whatever the pane kind.
+			if a.layout.FocusedPane() != nil && a.layout.FocusedResources() && a.layout.RightPanelVisible() {
 				a.layout.FocusDetails()
 				a.statusBar.SetHints(a.currentHints())
 			}
@@ -416,8 +419,9 @@ func (a App) executeCommand(command string) (tea.Model, tea.Cmd) {
 			a.statusBar.SetHints(a.currentHints())
 			return a, tea.Batch(descCmd, cmd)
 		} else {
-			// Horizontal: down = FocusDetails (focus-panel behavior)
-			if a.layout.FocusedSplit() != nil && a.layout.FocusedResources() && a.layout.RightPanelVisible() {
+			// Horizontal: down = FocusDetails (focus-panel behavior). FocusedPane,
+			// not FocusedSplit — see focus-right above.
+			if a.layout.FocusedPane() != nil && a.layout.FocusedResources() && a.layout.RightPanelVisible() {
 				a.layout.FocusDetails()
 				a.statusBar.SetHints(a.currentHints())
 			}
@@ -471,7 +475,9 @@ func (a App) executeCommand(command string) (tea.Model, tea.Cmd) {
 			a.layout.FocusResources()
 			a.keyTrie.Reset()
 			a.statusBar.SetHints(a.currentHints())
-		} else if a.layout.FocusedSplit() != nil && a.layout.RightPanelVisible() {
+		} else if a.layout.FocusedPane() != nil && a.layout.RightPanelVisible() {
+			// FocusedPane, not FocusedSplit — see focus-right: an exited terminal
+			// pane (whose keys reach the trie) can hand input to the panel too.
 			a.layout.FocusDetails()
 			a.statusBar.SetHints(a.currentHints())
 		}
@@ -556,15 +562,25 @@ func (a App) executeCommand(command string) (tea.Model, tea.Cmd) {
 		// after pop" from "back at root".
 		if focused := a.layout.FocusedSplit(); focused != nil && focused.Depth() > focused.NavFloor() {
 			focused.PopNav()
-			// Refresh with latest data from the pane's cluster store
-			if store := a.storeFor(focused); store != nil {
+			// Refresh with latest data from the pane's cluster store. Panes whose
+			// plugin supplies its own rows go through plugin.Populate instead, so a
+			// ClusterPopulating root (the issues queue) is re-scanned against this
+			// pane's cluster and namespace. Refresh runs first where implemented:
+			// it is what refills the backing data Populate then reads.
+			cl := a.clusterFor(focused)
+			if store := plugin.StoreOf(cl); store != nil {
 				if focused.InDrillDown() {
-					if sp, ok := focused.Plugin().(plugin.SelfPopulating); ok {
-						if r, ok := focused.Plugin().(plugin.Refreshable); ok {
-							r.Refresh(focused.EffectiveNamespace())
-						}
-						focused.SetObjects(sp.Objects())
-					} else {
+					if r, ok := focused.Plugin().(plugin.Refreshable); ok {
+						r.Refresh(focused.EffectiveNamespace())
+					}
+					// PopulateUnavailable falls through both branches on purpose: the
+					// plugin supplies its own rows (so the drill-down rebuild below is
+					// not its refresh path) but has none to give, and blanking the pane
+					// would be worse than showing what it already has.
+					switch objs, st := plugin.Populate(focused.Plugin(), cl, focused.EffectiveNamespace()); st {
+					case plugin.PopulateRows:
+						focused.SetObjects(objs)
+					case plugin.PopulateNotSupported:
 						a.refreshDrillDownSplit(focused)
 					}
 				} else if focused.Plugin().GVR().Group != "_ktui" {
@@ -573,11 +589,19 @@ func (a App) executeCommand(command string) (tea.Model, tea.Cmd) {
 					focused.SetObjects(objs)
 				}
 			}
-			if sp, ok := focused.Plugin().(plugin.SelfPopulating); ok && !focused.InDrillDown() {
+			if !focused.InDrillDown() {
 				if r, ok := focused.Plugin().(plugin.Refreshable); ok {
 					r.Refresh(focused.EffectiveNamespace())
 				}
-				focused.SetObjects(sp.Objects())
+				// This block sits OUTSIDE the `store != nil` guard above, so it also
+				// runs for a pane whose cluster is absent or storeless (mid group
+				// switch, mid re-dial). PopulateRows only: a degraded ClusterPopulating
+				// plugin answers PopulateUnavailable there, and pushing that nil would
+				// blank a populated triage queue into "nothing is broken" precisely
+				// when the connection is bad.
+				if objs, st := plugin.Populate(focused.Plugin(), cl, focused.EffectiveNamespace()); st == plugin.PopulateRows {
+					focused.SetObjects(objs)
+				}
 			}
 			if a.layout.RightPanelVisible() {
 				a.layout.FocusResources()
@@ -1897,10 +1921,7 @@ func (a App) handleGotoContexts() (tea.Model, tea.Cmd) {
 	// Refresh the PANES column before building rows.
 	a.syncContextPaneCounts()
 
-	var children []*unstructured.Unstructured
-	if sp, ok := p.(plugin.SelfPopulating); ok {
-		children = sp.Objects()
-	}
+	children, _ := plugin.Populate(p, a.clusterFor(focused), focused.EffectiveNamespace())
 
 	// Push the current resource onto the nav stack so back/Esc returns to it.
 	// parentName carries the focused pane's context purely as a label.
@@ -2079,9 +2100,10 @@ func (a App) handleResourcePickerCommand(input string) (tea.Model, tea.Cmd) {
 	}
 }
 
-// subscribeAndPopulate subscribes to the store for real resources,
-// or falls back to SelfPopulating for synthetic plugins.
-// For helm releases it returns a tea.Cmd to fetch data asynchronously.
+// subscribeAndPopulate subscribes to the store for real resources, or falls back
+// to the plugin's own rows (plugin.Populate — SelfPopulating or, for the issues
+// queue, ClusterPopulating against this pane's cluster + namespace) for synthetic
+// plugins. For helm releases it returns a tea.Cmd to fetch data asynchronously.
 func (a App) subscribeAndPopulate(split *ui.ResourceList, p plugin.ResourcePlugin, ns string) tea.Cmd {
 	cl := a.clusterFor(split)
 	store := plugin.StoreOf(cl)
@@ -2090,16 +2112,24 @@ func (a App) subscribeAndPopulate(split *ui.ResourceList, p plugin.ResourcePlugi
 		split.SetObjects(objs)
 		return nil
 	}
-	if sp, ok := p.(plugin.SelfPopulating); ok {
-		if _, ok := p.(plugin.Refreshable); ok {
-			if hc := a.helmClientFor(cl); hc != nil {
-				split.SetObjects(sp.Objects()) // show cached data immediately
-				opCmd := a.statusBar.StartOperation()
-				return tea.Batch(opCmd, fetchHelmReleasesCmd(hc, ns, a.config.APITimeout()))
-			}
-		}
-		split.SetObjects(sp.Objects())
+	objs, st := plugin.Populate(p, cl, ns)
+	if !st.Supplies() {
+		return nil
 	}
+	if st == plugin.PopulateUnavailable {
+		// A ClusterPopulating plugin that could not scan. The call still did its
+		// other job — starting the informers it reads — so leave the pane's current
+		// rows alone and let the resulting ResourceUpdatedMsg fill it in.
+		return nil
+	}
+	if _, refreshable := p.(plugin.Refreshable); refreshable {
+		if hc := a.helmClientFor(cl); hc != nil {
+			split.SetObjects(objs) // show cached data immediately
+			opCmd := a.statusBar.StartOperation()
+			return tea.Batch(opCmd, fetchHelmReleasesCmd(hc, ns, a.config.APITimeout()))
+		}
+	}
+	split.SetObjects(objs)
 	return nil
 }
 
@@ -2270,9 +2300,70 @@ func (a App) unsubscribeIfUnused(gvr schema.GroupVersionResource, namespace stri
 	// Unsubscribe on the focused split's cluster store (the GVR/ns being torn
 	// down belongs to the operation that triggered this, which runs on the
 	// focused pane's cluster).
-	if store := a.storeForFocused(); store != nil {
-		store.Unsubscribe(gvr, namespace)
+	a.unsubscribeGuarded(a.storeForFocused(), gvr, namespace)
+}
+
+// unsubscribeGuarded is the ONE place either teardown path is allowed to call
+// Store.Unsubscribe, and therefore the one place the plugin.ClusterPopulating
+// guard has to live. Both unsubscribeIfUnused and unsubscribeOnStoreIfUnused end
+// here after their own reachability scan; keeping the guard at this single choke
+// point is deliberate — it previously sat in unsubscribeIfUnused only, which left
+// the pane-close path (closeFocusedSplit → unsubscribeOnStoreIfUnused, on the
+// closing pane's OWN live store with other panes still on that context) able to
+// free a kind out from under an open queue.
+//
+// Coarse guard: while ANY open pane is plugin.ClusterPopulating (the issues triage
+// queue), tear nothing down at all.
+//
+// The callers' reachability tests can only see each split's OWN plugin GVR (plus
+// its nav-stack parents'), but a ClusterPopulating plugin subscribes GVRs that are
+// not its own — the issues queue's pane GVR is `_ktui/v1/issues` while it watches
+// every entry in its scan table: the row sources
+// (pods/deployments/statefulsets/daemonsets/services/nodes/PVCs) AND the
+// subscribe-only reference targets (ConfigMaps/Secrets/ServiceAccounts, plus a
+// second namespace-scoped PVC watch), plus a bucket per owner-walk hop — so
+// neither caller can know what such a pane needs. The list is not worth chasing
+// from here in any case: the guard is all-or-nothing, so it stays correct as the
+// table grows. Store.Unsubscribe cancels the informer AND deletes the
+// cache bucket, so tearing one of those down silently empties part of the queue:
+// the pane keeps rendering, just without an entire kind's findings. Reading
+// "healthy" while resources are broken is the one failure mode a triage view must
+// not have, so err towards over-subscribing.
+//
+// The trade-off is deliberate and was chosen over a `ScannedGVRs()` interface that
+// would let the reachability tests consult a pane's extra subscriptions: while such
+// a pane is open NO GVR is unsubscribed, on any store, which leaks in exactly the
+// same direction as the already-accepted `_ktui` subscription leak and is bounded
+// the same way (ctrl+r or exit). Context is ignored for the same reason.
+//
+// A pane drilled OUT of such a queue reads as its child plugin here, so the guard
+// does not cover it — acceptably, since the Escape pop-nav re-runs plugin.Populate
+// and re-subscribes whatever was freed meanwhile.
+func (a App) unsubscribeGuarded(store *k8s.Store, gvr schema.GroupVersionResource, namespace string) {
+	if store == nil {
+		return
 	}
+	if a.anySplitClusterPopulating() {
+		return
+	}
+	store.Unsubscribe(gvr, namespace)
+}
+
+// anySplitClusterPopulating reports whether any open split's plugin is
+// plugin.ClusterPopulating, i.e. whether some pane's rows come from GVRs other
+// than its own. See the guard in unsubscribeGuarded for why that blocks
+// teardown. Context is deliberately ignored: the guard is coarse on purpose.
+func (a App) anySplitClusterPopulating() bool {
+	for i := range a.layout.SplitCount() {
+		s := a.layout.SplitAt(i)
+		if s == nil {
+			continue
+		}
+		if _, ok := s.Plugin().(plugin.ClusterPopulating); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // contextNames returns the kube-context names known to the manager, mapped from
@@ -2426,6 +2517,11 @@ func (a App) storeForContext(ctx string) *k8s.Store {
 // have no informer and are skipped. This mirrors unsubscribeIfUnused but targets
 // an explicit store/context, which the group switch needs because the panes
 // have already been retargeted off the old store.
+//
+// Not only a group-switch path: closeFocusedSplit also calls it, on the CLOSING
+// pane's own live store while other panes are still on that context — which is why
+// the actual Unsubscribe goes through unsubscribeGuarded (see the
+// plugin.ClusterPopulating guard documented there) rather than being called here.
 func (a App) unsubscribeOnStoreIfUnused(store *k8s.Store, ctxName string, gvr schema.GroupVersionResource, namespace string) {
 	if store == nil || gvr.Group == "_ktui" {
 		return
@@ -2442,7 +2538,7 @@ func (a App) unsubscribeOnStoreIfUnused(store *k8s.Store, ctxName string, gvr sc
 			return // still needed by a drill-down parent on this cluster
 		}
 	}
-	store.Unsubscribe(gvr, namespace)
+	a.unsubscribeGuarded(store, gvr, namespace)
 }
 
 // asyncConnectCmd performs ONLY the blocking dial for ctxName off the Bubble Tea
@@ -2857,8 +2953,8 @@ func (a App) executeDelete(targets []*unstructured.Unstructured, force bool) (te
 			delete(a.pfHandles, obj.GetName())
 		}
 		a = a.syncIndicators()
-		if sp, ok := p.(plugin.SelfPopulating); ok {
-			focused.SetObjects(sp.Objects())
+		if objs, st := plugin.Populate(p, a.clusterFor(focused), focused.EffectiveNamespace()); st == plugin.PopulateRows {
+			focused.SetObjects(objs)
 		}
 		return a, nil
 	}

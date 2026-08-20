@@ -14,6 +14,16 @@ import (
 )
 
 var (
+	_ plugin.ResourcePlugin    = (*Plugin)(nil)
+	_ plugin.Uncoverable       = (*Plugin)(nil)
+	_ plugin.DrillDowner       = (*Plugin)(nil)
+	_ plugin.DrillUp           = (*Plugin)(nil)
+	_ plugin.HealthReporter    = (*Plugin)(nil)
+	_ plugin.HealthReasoner    = (*Plugin)(nil)
+	_ plugin.HealthCategorizer = (*Plugin)(nil)
+)
+
+var (
 	gvr           = schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
 	configMapsGVR = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}
 	secretsGVR    = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
@@ -63,7 +73,7 @@ func (p *Plugin) Row(obj *unstructured.Unstructured) []string {
 // with reason ProgressDeadlineExceeded), otherwise it falls back to the
 // shared replica-shortfall rule (ready < desired is a transitional Warning).
 func (p *Plugin) RowHealth(obj *unstructured.Unstructured) plugin.Health {
-	if deploymentFailing(obj) {
+	if _, failing := deploymentFailure(obj); failing {
 		return plugin.Error
 	}
 	desired := int32(workload.GetInt64(obj, "spec", "replicas"))
@@ -71,13 +81,51 @@ func (p *Plugin) RowHealth(obj *unstructured.Unstructured) plugin.Health {
 	return plugin.WorkloadHealth(ready, desired)
 }
 
-// deploymentFailing reports whether status.conditions[] carries an explicit
-// failure signal: Available=False or Progressing with the
-// ProgressDeadlineExceeded reason. It never panics on missing fields.
-func deploymentFailing(obj *unstructured.Unstructured) bool {
+// HealthReason implements plugin.HealthReasoner, naming what made the Deployment
+// unhealthy: the failing condition's own reason when there is one, otherwise the
+// replica shortfall that RowHealth flagged.
+//
+// It gates on RowHealth and then reads the very same fields RowHealth read, so
+// the two cannot disagree about whether a Deployment is broken.
+func (p *Plugin) HealthReason(obj *unstructured.Unstructured) string {
+	if p.RowHealth(obj) == plugin.Healthy {
+		return ""
+	}
+	if reason, failing := deploymentFailure(obj); failing {
+		return reason
+	}
+	// Reaching here means RowHealth's only remaining verdict applied — a
+	// WorkloadHealth replica shortfall — so the counts are the reason.
+	return fmt.Sprintf("%d/%d ready",
+		workload.GetInt64(obj, "status", "readyReplicas"),
+		workload.GetInt64(obj, "spec", "replicas"))
+}
+
+// HealthCategory implements plugin.HealthCategorizer. Both of RowHealth's
+// non-Healthy verdicts — an explicit Available=False / ProgressDeadlineExceeded
+// condition and a bare replica shortfall — describe the same thing at this
+// level: the Deployment is not running what it was asked to run. The specific
+// cause belongs to the pod underneath, which carries its own category, and the
+// issues dedupe pass uses exactly that to suppress this parent row in favour of
+// the child's when both name the same subject.
+//
+// It gates on RowHealth for the same reason HealthReason does, so the three can
+// never disagree about whether a Deployment is broken.
+func (p *Plugin) HealthCategory(obj *unstructured.Unstructured) plugin.Category {
+	if p.RowHealth(obj) == plugin.Healthy {
+		return ""
+	}
+	return plugin.CategoryWorkloadDegraded
+}
+
+// deploymentFailure reports whether status.conditions[] carries an explicit
+// failure signal — Available=False or Progressing with the
+// ProgressDeadlineExceeded reason — and, when it does, the reason to display for
+// it. It never panics on missing fields.
+func deploymentFailure(obj *unstructured.Unstructured) (reason string, failing bool) {
 	conditions, found, err := unstructured.NestedSlice(obj.Object, "status", "conditions")
 	if err != nil || !found {
-		return false
+		return "", false
 	}
 	for _, c := range conditions {
 		cond, ok := c.(map[string]any)
@@ -88,13 +136,18 @@ func deploymentFailing(obj *unstructured.Unstructured) bool {
 		condStatus, _ := cond["status"].(string)
 		condReason, _ := cond["reason"].(string)
 		if condType == "Available" && condStatus == "False" {
-			return true
+			if condReason == "" {
+				// The condition itself is the only signal available, and an
+				// Error row must never carry a blank reason.
+				return "Unavailable", true
+			}
+			return condReason, true
 		}
 		if condType == "Progressing" && condReason == "ProgressDeadlineExceeded" {
-			return true
+			return condReason, true
 		}
 	}
-	return false
+	return "", false
 }
 
 func (p *Plugin) Describe(ctx context.Context, obj *unstructured.Unstructured) (render.Content, error) {

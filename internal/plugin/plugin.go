@@ -154,6 +154,89 @@ type NodeLinker interface {
 	GoToNode(cl Cluster, obj *unstructured.Unstructured) (ResourcePlugin, *unstructured.Unstructured)
 }
 
+// EventSubject is an optional interface for plugins whose rows are proxies for a
+// different object. The describe path's event lookup targets the returned subject
+// instead of the row, since a proxy row's own name and GVR match no events.
+//
+// Events are appended by the app, not by any plugin's Describe (they need a store,
+// which Describe has no argument for), and the app resolves the kind to match on
+// from the pane plugin's own GVR. For a proxy row — an issues-queue finding, say,
+// whose GVR is synthetic and whose name is a composite — that resolves to nothing
+// and the events block is silently skipped. Reporting the real (gvr, name) here
+// redirects the lookup at the resource the row is about.
+//
+// ok is false for any row whose subject cannot be determined (a malformed or
+// missing back-reference), in which case the app falls back to the row itself.
+type EventSubject interface {
+	EventSubject(obj *unstructured.Unstructured) (gvr schema.GroupVersionResource, name string, ok bool)
+}
+
+// Detector is an OPTIONAL interface for plugins whose problems need
+// cross-object lookups — does the Secret this pod names actually exist? does
+// this Service select any ready pod? — or that can report more than one problem
+// about a single object. It is discovered by type assertion like every other
+// optional interface here, never registered.
+//
+// Detect APPENDS to RowHealth; it does not replace it. A plugin implementing the
+// health interfaces AND Detector contributes its synthesised health finding
+// *and* everything Detect returns: a crashlooping pod that also names a missing
+// Secret is two findings, and the issues pipeline's dedupe pass — not the plugin
+// — decides whether one subsumes the other. Reading the contract the other way
+// round (Detector replaces RowHealth) deletes every crashloop / ImagePullBackOff
+// / OOMKilled row the moment a plugin gains Detect, so adding a detector would
+// produce strictly FEWER rows than before.
+//
+// The corollary is that a detector MUST NOT re-emit a category its own RowHealth
+// already reports. Both sources are appended verbatim, so a detector that
+// re-derives crashloop yields two findings for one problem; they carry the same
+// subject and category but different fingerprints, which is exactly the shape
+// the fold is required to keep apart, and the queue shows the incident twice.
+// Detect is for what RowHealth structurally cannot see.
+//
+// The Cluster argument supplies the store/discovery for the cluster the request
+// targets (the focused pane's cluster), so one registered instance serves every
+// pane. It may be nil and its Store() may be nil — a degraded connection — in
+// which case implementations return nil rather than panicking. Note that a
+// missing object read out of an unsynced or never-subscribed bucket is NOT
+// evidence of absence; a detector that treats it as such fabricates a finding
+// for every reference in the cluster the moment RBAC denies the list.
+//
+// Returning nil or an empty slice means "nothing detected". Every returned
+// Finding must satisfy Finding.Valid. Detect runs over every cached object of
+// its kind on every scan, so it must be cheap and must issue no API calls: read
+// the informer cache through cl.Store() only.
+type Detector interface {
+	Detect(cl Cluster, obj *unstructured.Unstructured) []Finding
+}
+
+// HealthCategorizer is an OPTIONAL third companion to HealthReporter and
+// HealthReasoner, completing the triple: RowHealth says how bad a row is,
+// HealthReason says why in the cluster's own words, and HealthCategory says
+// which stable problem family that reason belongs to. The issues queue
+// synthesises one Finding from all three whenever RowHealth is non-Healthy. Like
+// the other two it is discovered by type assertion, so a plugin may implement
+// HealthReporter alone and simply contribute no classification.
+//
+// It exists so that classification stays with the kind — the standing invariant
+// that a kind's health logic is never re-implemented inside
+// internal/plugins/issues. The rejected alternative was a (kind, reason) →
+// Category map in the issues package, which would have to be kept in sync by
+// hand against six plugins' status derivations, and which the pods plugin
+// defeats outright: computePodStatus returns arbitrary kubelet reasons plus
+// generated forms such as "Init:Signal:9" and "ExitCode:137", so the mapping is
+// only decidable at the point the reason is derived.
+//
+// Implementations must hold the same biconditional HealthReason holds:
+// HealthCategory returns "" exactly when RowHealth returns Healthy. Derive it
+// from the same code path that derives the reason — ideally the same switch — so
+// the two cannot disagree. Because those vocabularies are open-ended, a
+// non-Healthy object whose reason maps to no defined Category must return
+// CategoryUnknown, never "": "" means healthy, and conflating the two silently
+// drops a genuinely broken object from the queue.
+type HealthCategorizer interface {
+	HealthCategory(obj *unstructured.Unstructured) Category
+}
+
 // GoToer is an optional interface for plugins that navigate to a different resource view on Enter.
 type GoToer interface {
 	GoTo(obj *unstructured.Unstructured) (resourceName string, namespace string, ok bool)
@@ -184,6 +267,98 @@ type PaneCountSetter interface {
 // Used by synthetic views like api-resources that don't watch real K8s resources.
 type SelfPopulating interface {
 	Objects() []*unstructured.Unstructured
+}
+
+// ClusterPopulating is SelfPopulating for plugins whose rows are DERIVED from a
+// specific cluster and namespace rather than from process-local state. Synthetic
+// views that aggregate live cluster data (e.g. the issues triage queue, which
+// scans several GVRs out of the pane's store) implement this instead of
+// SelfPopulating, because Objects() has no way to know which pane is asking.
+//
+// The Cluster is supplied per call, exactly like DrillDowner and Uncoverable, so
+// one registered instance serves every pane. Implementations MUST therefore be
+// stateless: the alternative — a SetCluster(cl, ns) push setter in the style of
+// PaneCountSetter — would store per-pane state on the single shared instance, and
+// two panes on different clusters (or different namespaces) would race with
+// last-write-wins.
+//
+// The Cluster may be nil, and its Store() may be nil (a degraded connection).
+// Implementations decide how to degrade — typically returning nil rows — because
+// only the plugin knows whether it has anything meaningful to show without a
+// cluster.
+//
+// nil and a non-nil empty slice are different answers: nil means "could not
+// produce rows" and must leave an already-populated pane untouched for the next
+// tick to retry, while an empty non-nil slice means "produced rows, there are
+// none" and clears the pane. Return nil only for the degraded cases above; a
+// successful pass that finds nothing must return non-nil.
+//
+// Callers never test that nil themselves — Populate converts it into
+// PopulateUnavailable, which is what every read site branches on.
+type ClusterPopulating interface {
+	ObjectsFor(cl Cluster, namespace string) []*unstructured.Unstructured
+}
+
+// PopulateStatus is Populate's answer to "who supplies this pane's rows, and did
+// they arrive?". It exists so the nil-vs-empty contract on ClusterPopulating lives
+// in one helper instead of being re-derived (or, as happened once, silently
+// dropped) at each call site.
+type PopulateStatus int
+
+const (
+	// PopulateNotSupported: the plugin supplies no rows of its own, so the caller
+	// must read the k8s.Store informer cache instead. The returned slice is nil.
+	PopulateNotSupported PopulateStatus = iota
+
+	// PopulateRows: the plugin produced its rows. Possibly zero of them, which is a
+	// real answer — a caller that writes rows into a pane should push the slice as
+	// it is, clearing whatever the pane was showing.
+	PopulateRows
+
+	// PopulateUnavailable: the plugin supplies its own rows but could not produce
+	// any right now — a ClusterPopulating plugin returned nil because it has no
+	// cluster, no store, or a connection mid-re-dial. The returned slice is nil and
+	// a caller that writes rows into a pane MUST skip SetObjects, leaving the pane's
+	// current rows in place for the next tick to refresh. Blanking instead would
+	// turn "no data yet" into "nothing is broken", which for the issues triage queue
+	// is the one lie it must not tell. Callers that only READ the rows (e.g.
+	// resolveSnapSourceObject scanning for a name) can treat this exactly like an
+	// empty result.
+	PopulateUnavailable
+)
+
+// Supplies reports whether the plugin supplies its own rows at all, i.e. whether
+// the caller must NOT fall back to the informer store. True for both PopulateRows
+// and PopulateUnavailable.
+func (s PopulateStatus) Supplies() bool { return s != PopulateNotSupported }
+
+// Populate is the single entry point every "who supplies this pane's rows?" call
+// site should use. It prefers ClusterPopulating (rows scoped to the calling
+// pane's cluster + namespace) and falls back to SelfPopulating (rows independent
+// of any cluster), reporting PopulateNotSupported when the plugin populates
+// neither way — which means the caller must read the k8s.Store informer cache
+// instead.
+//
+// cl and ns are forwarded untouched, including a nil cl; see ClusterPopulating
+// for why the helper must not normalise them.
+//
+// The two interfaces differ in what a nil slice means, and that difference is
+// exactly what the status encodes. A ClusterPopulating nil is "could not produce
+// rows" (PopulateUnavailable). A SelfPopulating nil has always simply meant "no
+// rows" — several implementors return nil when their backing list is empty — so it
+// is reported as PopulateRows and those plugins are unaffected by the distinction.
+func Populate(p ResourcePlugin, cl Cluster, ns string) ([]*unstructured.Unstructured, PopulateStatus) {
+	if cp, ok := p.(ClusterPopulating); ok {
+		objs := cp.ObjectsFor(cl, ns)
+		if objs == nil {
+			return nil, PopulateUnavailable
+		}
+		return objs, PopulateRows
+	}
+	if sp, ok := p.(SelfPopulating); ok {
+		return sp.Objects(), PopulateRows
+	}
+	return nil, PopulateNotSupported
 }
 
 // Refreshable is an optional interface for SelfPopulating plugins that need

@@ -588,3 +588,138 @@ func TestBindingMatchesContext_LogsScope(t *testing.T) {
 		t.Fatal("logs scope should not match list context")
 	}
 }
+
+// findChord returns the top-level chord bound to key, or nil.
+func findChord(bindings []Binding, key string) *Binding {
+	for i := range bindings {
+		if bindings[i].Key == key && len(bindings[i].Keys) > 0 {
+			return &bindings[i]
+		}
+	}
+	return nil
+}
+
+func TestDefaultBindings_IssuesChordEntries(t *testing.T) {
+	bindings := DefaultBindings()
+
+	for _, tc := range []struct{ chord, command string }{
+		{"g", "goto-issues"},
+		{"o", "split-issues"},
+	} {
+		chord := findChord(bindings, tc.chord)
+		if chord == nil {
+			t.Fatalf("no %q chord in default bindings", tc.chord)
+		}
+		var found []Binding
+		for _, b := range chord.Keys {
+			if b.Key == "I" {
+				found = append(found, b)
+			}
+		}
+		if len(found) != 1 {
+			t.Fatalf("%s chord: want exactly one \"I\" entry, got %d", tc.chord, len(found))
+		}
+		if found[0].Command != tc.command {
+			t.Errorf("%s I: want command %q, got %q", tc.chord, tc.command, found[0].Command)
+		}
+		if found[0].Help != "issues" {
+			t.Errorf("%s I: want help %q, got %q", tc.chord, "issues", found[0].Help)
+		}
+	}
+}
+
+// The issues queue's DefaultSort is SEVERITY, and sort-<COLUMN> is a generic
+// prefix dispatcher, so without a bound sort-SEVERITY the default order is
+// one-way: sorting by NAME or AGE could never be undone. Capital "S" is the
+// shift-for-the-second-claimant pick (lowercase "s" is already status), and the
+// For filter keeps it out of every other view's sort chord.
+func TestDefaultBindings_SortChordHasSeverity(t *testing.T) {
+	chord := findChord(DefaultBindings(), "S")
+	if chord == nil {
+		t.Fatal("no \"S\" sort chord in default bindings")
+	}
+	var found []Binding
+	for _, b := range chord.Keys {
+		if b.Command == "sort-SEVERITY" {
+			found = append(found, b)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("want exactly one sort-SEVERITY entry in the S chord, got %d", len(found))
+	}
+	if found[0].Key != "S" {
+		t.Errorf("sort-SEVERITY key = %q, want %q", found[0].Key, "S")
+	}
+	if len(found[0].For) != 1 || found[0].For[0] != "issues" {
+		t.Errorf("sort-SEVERITY For = %v, want [issues]", found[0].For)
+	}
+
+	// Reachable as S S from the issues view, and only from it.
+	bs := NewBindingSet(DefaultBindings())
+	trie := bs.TrieFor("resources", "issues")
+	if _, _, resolved := trie.Press("S"); resolved {
+		t.Fatal("S should descend into the sort chord on the issues view")
+	}
+	if cmd, _, resolved := trie.Press("S"); !resolved || cmd != "sort-SEVERITY" {
+		t.Errorf("S S on the issues view = (%q, resolved=%v), want sort-SEVERITY", cmd, resolved)
+	}
+	other := bs.TrieFor("resources", "pods")
+	if _, _, resolved := other.Press("S"); resolved {
+		t.Fatal("S should descend into the sort chord on the pods view too")
+	}
+	if cmd, _, resolved := other.Press("S"); !resolved || cmd != "" {
+		t.Errorf("S S on the pods view = (%q, resolved=%v), want unbound", cmd, resolved)
+	}
+}
+
+// Capital I was chosen because lowercase "i" already belongs to ingresses. If a
+// later change reassigns it, the shift-for-the-second-claimant convention breaks
+// and users lose a binding they have in muscle memory.
+func TestDefaultBindings_LowercaseIStillIngresses(t *testing.T) {
+	bindings := DefaultBindings()
+
+	for _, tc := range []struct{ chord, command string }{
+		{"g", "goto-ingresses"},
+		{"o", "split-ingresses"},
+	} {
+		chord := findChord(bindings, tc.chord)
+		if chord == nil {
+			t.Fatalf("no %q chord in default bindings", tc.chord)
+		}
+		var got string
+		for _, b := range chord.Keys {
+			if b.Key == "i" {
+				got = b.Command
+			}
+		}
+		if got != tc.command {
+			t.Errorf("%s i: want command %q, got %q", tc.chord, tc.command, got)
+		}
+	}
+}
+
+// A chord's direct children are all reachable from the same prefix, so a
+// duplicate key there silently shadows the earlier entry (see
+// TestNewBindingSet_TrieFor_LaterBindingWins) with no error anywhere.
+func TestDefaultBindings_NoDuplicateKeysWithinChords(t *testing.T) {
+	var check func(path string, bindings []Binding)
+	check = func(path string, bindings []Binding) {
+		seen := make(map[string]string, len(bindings))
+		for _, b := range bindings {
+			if prev, dup := seen[b.Key]; dup {
+				t.Errorf("chord %q: duplicate key %q (%q shadowed by %q)", path, b.Key, prev, b.Command)
+			}
+			seen[b.Key] = b.Command
+			if len(b.Keys) > 0 {
+				check(path+" "+b.Key, b.Keys)
+			}
+		}
+	}
+	// Only chords: the top level intentionally repeats keys across differing
+	// Scope/For filters (e.g. "s" is both scale and the exec chord).
+	for _, b := range DefaultBindings() {
+		if len(b.Keys) > 0 {
+			check(b.Key, b.Keys)
+		}
+	}
+}

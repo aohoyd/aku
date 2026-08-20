@@ -21,6 +21,9 @@ A terminal UI for managing Kubernetes clusters, built with [Bubble Tea](https://
 - Drill-down navigation between related resources (deployment → replicaset → pods → containers, and service → endpointslice → pods), with `Backspace` to walk back up to a resource's owner/source (parent — including endpointslice → service), and `gN` to jump from a pod to its hosting Node
 
 **Views**
+- Issues view (`g I`, short name `is`; `o I` opens it in a split — plain `g i` is still ingresses) — a sortable triage queue of everything aku considers broken, **grouped by subject and category** rather than listed per offending object: a finding detected on a pod is folded onto the workload that owns it (walking ownerRefs all the way up — pod → replicaset → deployment, pod → job → cronjob), so 50 crashlooping pods are **one** row titled after their Deployment with `COUNT 50`, not 50 rows. Columns are `SEVERITY KIND NAME COUNT REASON MESSAGE AGE`, with `NAMESPACE` prepended in All-Namespaces mode; `COUNT` is the fan-out and is blank when a row stands only for itself, and `AGE` is the subject's own age, not how long it has been broken. Seven kinds are scanned — pods, deployments, statefulsets, daemonsets, and services in the pane's namespace, plus nodes and PVCs in All-Namespaces mode only. Errors sort above Warnings, and REASON carries real strings (`CrashLoopBackOff`, `ImagePullBackOff`, `OOMKilled`, `2/5 ready`, `NotReady`, `Pending`, `Lost`), so `|crashloop` still facets the queue through the normal filter. Rows are also deduplicated along the ownership chain: the crashlooping pod that used to appear twice — an `Error` row for the Pod and a `2/5 ready` `Warning` row for its Deployment — is now one row, the parent's replica arithmetic suppressed in favour of the child's more specific cause. `Enter` drills into **all** of the row's members, uncapped (all 50 pods), and every affordance works from there (YAML, describe, logs, exec, drill down to containers); `d` shows the issue's category, count and message plus the subject's own describe, including its events (the member list printed there is capped at 10 with a "showing 10 of N" note — only the printed list is capped, never the drill-down); `y` shows the subject's YAML
+- Issues detectors — most rows still come from the same per-kind health signals that tint rows in the resource views, with no separate detection engine, and two detector families supply what a single object's own status cannot express. **Dangling references**: an imagePullSecret, ConfigMap, Secret, PVC or ServiceAccount named by a live pod spec with nothing behind it — across volumes (plain and `projected` sources), `envFrom`, and `env.valueFrom`, including a missing *key* inside a ConfigMap/Secret that does exist — with the new `MESSAGE` column naming the missing object (`imagePullSecret "regcred" not found`). `optional: true` references, the auto-created `default` ServiceAccount, and completed (`Succeeded`/`Failed`) pods are skipped, as are `ephemeral` volume claim templates (the controller creates those) and CSI/in-tree driver secret refs. **Service no-endpoints**: a Service whose selector matches no ready pods, softened to "backing workload scaled to 0" when the workload behind it is deliberately at zero replicas, and exempt for `ExternalName` and selectorless Services. Severity for a dangling reference tracks whether the workload is *currently* broken by it: a `Warning` while the container naming it is still running (it started before the object was deleted and merely cannot restart), an **`Error`** once that container is waiting or never started — and for pod-level references (volumes, PVCs, the ServiceAccount) the question is asked of the pod, so they are `Error` whenever no container is running. A missing `imagePullSecret` is the one unconditional `Warning`, a deliberate divergence from radar, which calls it critical
+- Issues caveats, which matter more than the features. A reference is only reported when the target kind's cache is **synced**, so a user without permission to list Secrets sees *silence* about Secret references rather than every one of them fabricated as broken — the queue can therefore be quiet about a kind it cannot see, and a quiet queue is not proof of a healthy cluster. Opening the queue starts informers for the kinds it scans **plus** the reference targets it does not list there (ConfigMaps, Secrets, ServiceAccounts, and PVCs — which a namespaced pane watches for reference checking even though it lists them only in All-Namespaces mode) **plus** one informer per owner hop per namespace containing a finding (replicasets, jobs, cronjobs, owner CRDs); all of these persist for the session (until `ctrl+r` or exit) even after the pane closes, and the owner-hop set only grows. Terminating pods are deliberately excluded so a rolling update doesn't flood the queue. On the queue itself two keys are inert: `e` (edit) is a no-op, and `ctrl+d` (delete) prompts as usual and then fails with an error toast — it tries to delete the synthetic row against its own `_ktui/v1/issues` GVR. That is pre-existing behavior shared with `api-resources` and `aku-messages`, not specific to this view
 - YAML view with syntax highlighting (managedFields stripped)
 - Helm release values view: user-supplied (`v`) or full coalesced (`V`) in the YAML panel
 - Describe view with events and environment variable resolution
@@ -62,7 +65,7 @@ A terminal UI for managing Kubernetes clusters, built with [Bubble Tea](https://
 - Vim-style keybindings with multi-key sequences (`gg`, `gp`, `gd`, etc.)
 - Fuzzy resource picker (`:`) and namespace picker (`Ctrl+n`)
 - Regex search (`/`) and filter (`Ctrl+/`) in both list and detail views
-- Column sorting by name, namespace, age, status, or kind
+- Column sorting by name, namespace, age, status, kind, or (in the issues view) severity
 - Multi-cluster context switching: global overlay picker (`gx`), in-pane contexts list (`gX`), or open it in a new split (`oX`) for side-by-side live panes on different clusters
 - Fully customizable keybindings via YAML
 
@@ -271,12 +274,16 @@ syntax:
 
 The example above is partial — it shows a representative subset of keys. The full set of settable keys (all `ui`, `status`, `syntax`, `search`, and `log` fields) is enumerated in the theme source (`internal/theme/theme.go`); any key you omit keeps its default.
 
-The `status.failed` and `status.pending` colors also drive k9s-style whole-row health tinting across pods, containers, deployments, statefulsets, daemonsets, and replicasets. What tints red (`status.failed`) versus yellow (`status.pending`) depends on the resource kind:
+The `status.failed` and `status.pending` colors also drive k9s-style whole-row health tinting across pods, containers, deployments, statefulsets, daemonsets, replicasets, nodes, and persistentvolumeclaims. What tints red (`status.failed`) versus yellow (`status.pending`) depends on the resource kind:
 
 - **Pods** classify by pod phase: failure phases (`Failed`, `OOMKilled`, `Terminating`, and prefixes like `Init:*`, `Signal:*`, `ExitCode:*`, plus `CrashLoopBackOff`/`ImagePullBackOff`) tint red; transitional phases (`Pending`, `ContainerCreating`) tint yellow.
 - **Containers** classify by *container state*, not pod phase: a waiting container with a known failure reason (`ErrImagePull`, `ImagePullBackOff`, `CrashLoopBackOff`, `CreateContainerError`, `CreateContainerConfigError`, `InvalidImageName`, `RunContainerError`), a terminated container with a non-zero exit code, or a running-but-not-ready container tints red; any other waiting state (e.g. `ContainerCreating`) tints yellow.
 - **Deployments** tint red on an explicit failure condition — `Available=False` *or* a `Progressing` condition with reason `ProgressDeadlineExceeded` — and otherwise yellow while ready replicas are below desired.
 - **StatefulSets, DaemonSets, ReplicaSets** only ever tint yellow (ready < desired) and never red. Among workloads, only Deployments can go red.
+- **Nodes** tint red when the `Ready` condition is not `True` (or is missing entirely), and yellow on `MemoryPressure`/`DiskPressure`/`PIDPressure`. A cordoned (`spec.unschedulable`) but Ready node stays plain — a cordon is a deliberate admin action, not a failure.
+- **PersistentVolumeClaims** tint red on phase `Lost` and yellow on `Pending`; `Bound`, missing, or any unrecognized phase stays plain.
+
+The Issues view reuses these very classifications rather than computing its own, so a red or yellow row there means the same thing it does in the resource's own list view. Six of the seven kinds it scans are tinting kinds; **services** are the exception — they have no health classification of their own and appear in the queue only through the cross-object no-endpoints detector, so a Service never tints in its own list view. The dangling-reference detector is likewise invisible to tinting: it can report a row (`Warning` or `Error` — see the severity rules in the Issues detectors bullet above) against a workload whose own status classification is healthy. (Containers and replicasets tint but are not scanned, and terminating pods tint red yet are excluded from the queue — see the Issues bullets under Views.)
 
 Healthy, fully-ready rows stay default-colored. **Marks always win**: a marked row keeps its mark style and a marked cursor row uses a combined mark+cursor style. For unmarked rows the rule depends on whether the row is under the cursor and whether the pane's selection is active — that is, whether the pane's list *or* its detail panel is focused. Non-cursor unready/transitional rows get the foreground health tint (red/yellow). The unmarked cursor row depends on that selection state: while the pane's selection is active (its list or detail panel is focused) an unready/transitional cursor row is *filled* with the status color (red/yellow) and rendered with dark text (`ui.text_on_status`) — health overrides the plain selection style for that one row so the k9s-style signal stays visible under the cursor, including while you scroll the detail panel — while a healthy cursor row keeps the plain selection style; in an **inactive** pane (another pane is active — a full blur, not merely a dimmed border) the cursor row is rendered exactly like a normal row — the health tint (red/yellow) if it's unready, plain if it's healthy — with no cursor highlight.
 
@@ -285,6 +292,8 @@ Healthy, fully-ready rows stay default-colored. **Marks always win**: a marked r
 To install the bundled Midnight Commander theme, create the themes directory and copy `themes/midnight-commander.yaml` from the repo into it (`mkdir -p ~/.config/aku/themes/ && cp themes/midnight-commander.yaml ~/.config/aku/themes/`), then set `theme: midnight-commander` in `config.yaml`. It gives aku a classic blue MC-style canvas.
 
 To install the bundled Kaku Dark theme, copy `themes/kaku-dark.yaml` the same way (`mkdir -p ~/.config/aku/themes/ && cp themes/kaku-dark.yaml ~/.config/aku/themes/`), then set `theme: kaku-dark` in `config.yaml`. It paints a deep `#15141B` canvas with a purple cursor accent and sand-orange highlights, modeled on the [Kaku terminal](https://github.com/tw93/Kaku).
+
+To install the bundled Cendre Soft theme, copy `themes/cendre-soft.yaml` the same way (`mkdir -p ~/.config/aku/themes/ && cp themes/cendre-soft.yaml ~/.config/aku/themes/`), then set `theme: cendre-soft` in `config.yaml`. It paints a warm ash `#231F1D` canvas with cream text and soft salmon/apricot accents, ported from the [Cendre](https://github.com/Aejkatappaja/cendre) Zed theme.
 
 ## Embedded terminals
 
@@ -409,8 +418,11 @@ aku doesn't just list the YAML — it **fabricates the runtime that controllers 
 - **DaemonSet** → one Pod
 - **Job** → one Pod; **CronJob** → one Job → one Pod
 - **Service** → an EndpointSlice (carrying the `kubernetes.io/service-name` label) addressing the matching fabricated Pods
+- **Node** → no children, but the declared Node's status is **normalized**: when it has no `status.conditions`, aku stamps a `Ready=True`/`KubeletReady` condition (with heartbeat/transition timestamps) onto it. Without that, a hand-written Node would render red as `Unknown` — the nodes plugin reads a missing `Ready` condition as a broken node, which is right for a live cluster but a lie for a manifest with no kubelet to report one. This is the one declared kind aku edits rather than only reading, so it is visible in the YAML view (`y`) and it keeps declared Nodes out of the issues queue.
 
-Fabricated objects carry **deterministic UIDs** (a stable hash of kind+namespace+name) so owner-ref drill-down (Deployment → ReplicaSet → Pods) resolves and runs are reproducible. Synthesized Pods are stamped **healthy/green** — `Running`, all containers ready, with a synthetic pod IP and start time; user-supplied objects that already carry a status keep it.
+Fabricated objects carry **deterministic UIDs** (a stable hash of kind+namespace+name) so owner-ref drill-down (Deployment → ReplicaSet → Pods) resolves and runs are reproducible. Synthesized Pods are stamped **healthy/green** — `Running`, all containers ready, with a synthetic pod IP and start time.
+
+Declared objects keep whatever status they ship with, and are only filled in where they have none: a Deployment/StatefulSet/DaemonSet with no `status` at all gets healthy replica counts (any `status`, even `status: {}`, is left untouched), and a Node with no `status.conditions` gets the `Ready` condition above (here a `status` block alone is not enough to opt out — the conditions list is what's checked, and an explicitly empty list is preserved).
 
 ### Namespaces
 
@@ -431,7 +443,7 @@ The `manifests` context has no real API server, so anything that needs one is bl
 ### Limitations
 
 - There are no real Pods, so logs, exec, and debug have nothing to attach to (they toast).
-- Rendered manifests have **no real status** — synthesized health is fabricated, not observed; user objects that ship without a status are shown as-is.
+- Rendered manifests have **no real status** — every green row is fabricated, not observed. Declared objects are shown as-is except where "What gets simulated" says otherwise: a status-less Deployment/StatefulSet/DaemonSet gets healthy replica counts, and a Node without `status.conditions` gets a `Ready` condition stamped on.
 - Only `EndpointSlice` is synthesized for Services; the legacy `Endpoints` view is not populated.
 - Unknown/CRD kinds get a **best-effort plural** for the resource name plus a warning (there's no live discovery to ask); they browse and show YAML, but nothing is synthesized for them.
 
@@ -493,8 +505,10 @@ The `c` chord copies or opens whatever the focused pane is showing. Copies attem
 | `o enter` | Open selected resource's children in a new split |
 | `o backspace` | Open selected resource's parent in a new split (owner, or for an endpointslice its Service), matching in-pane `Backspace` |
 | `oN` | Open the hosting Node in a new split, matching in-pane `gN`, pods only |
+| `gI` / `oI` | Open the issues triage queue (`g` in current pane, `o` in a new split); lowercase `gi`/`oi` are ingresses |
 | `gX` / `oX` | Open the contexts list (`g` in current pane, `o` in a new split) |
 | `S + n/N/a/s` | Sort by name/namespace/age/status |
+| `S S` | Sort by severity (issues view only) |
 
 ### Detail Panel
 

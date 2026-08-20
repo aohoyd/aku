@@ -164,6 +164,163 @@ func TestPluginRowHealth(t *testing.T) {
 	}
 }
 
+// stsHealthFixture is one row of the RowHealth/HealthReason/HealthCategory
+// truth table. There is no wantCategory field: every non-Healthy StatefulSet is
+// CategoryWorkloadDegraded, so wantHealth alone determines it.
+type stsHealthFixture struct {
+	name       string
+	obj        *unstructured.Unstructured
+	wantHealth plugin.Health
+	wantReason string
+}
+
+// stsHealthFixtures is shared by the health, reason and biconditional tests so
+// all three provably run over the same inputs — the biconditional is only
+// meaningful over fixtures whose health *and* reason are independently asserted.
+var stsHealthFixtures = []stsHealthFixture{
+	{
+		name: "ready below desired",
+		obj: healthStatefulSet(map[string]any{"replicas": int64(5)},
+			map[string]any{"readyReplicas": int64(2)}),
+		wantHealth: plugin.Warning,
+		wantReason: "2/5 ready",
+	},
+	{
+		name: "fully ready",
+		obj: healthStatefulSet(map[string]any{"replicas": int64(3)},
+			map[string]any{"readyReplicas": int64(3)}),
+		wantHealth: plugin.Healthy,
+		wantReason: "",
+	},
+	{
+		// WorkloadHealth calls desired 0 Healthy, so a deliberately scaled-down
+		// StatefulSet must not report a reason either.
+		name: "scaled to zero",
+		obj: healthStatefulSet(map[string]any{"replicas": int64(0)},
+			map[string]any{"readyReplicas": int64(0)}),
+		wantHealth: plugin.Healthy,
+		wantReason: "",
+	},
+	{
+		// status.readyReplicas is omitted entirely, not zeroed — the shape a
+		// StatefulSet reports before its first pod becomes ready. An explicit 0
+		// is a different object shape, and this is the one GetInt64 must survive.
+		name:       "ready replicas absent",
+		obj:        healthStatefulSet(map[string]any{"replicas": int64(3)}, map[string]any{}),
+		wantHealth: plugin.Warning,
+		wantReason: "0/3 ready",
+	},
+	{
+		name:       "missing status",
+		obj:        healthStatefulSet(map[string]any{"replicas": int64(2)}, nil),
+		wantHealth: plugin.Warning,
+		wantReason: "0/2 ready",
+	},
+	{
+		// Neither spec nor status present: desired reads 0, so this is Healthy
+		// and must stay reasonless rather than panicking on the missing fields.
+		name:       "no spec and no status",
+		obj:        healthStatefulSet(nil, nil),
+		wantHealth: plugin.Healthy,
+		wantReason: "",
+	},
+}
+
+func TestStatefulSetRowHealthFixtures(t *testing.T) {
+	p := New().(*Plugin)
+	for _, tc := range stsHealthFixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := p.RowHealth(tc.obj); got != tc.wantHealth {
+				t.Errorf("RowHealth = %v, want %v", got, tc.wantHealth)
+			}
+		})
+	}
+}
+
+func TestStatefulSetHealthReason(t *testing.T) {
+	p := New().(*Plugin)
+	for _, tc := range stsHealthFixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := p.HealthReason(tc.obj); got != tc.wantReason {
+				t.Errorf("HealthReason = %q, want %q", got, tc.wantReason)
+			}
+		})
+	}
+}
+
+// TestStatefulSetHealthBiconditional pins the contract the issues queue rests
+// on: RowHealth != Healthy exactly when HealthReason != "". A drift here ships
+// as a blank REASON cell or a broken StatefulSet silently missing from the queue.
+func TestStatefulSetHealthBiconditional(t *testing.T) {
+	p := New().(*Plugin)
+	for _, tc := range stsHealthFixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			unhealthy := p.RowHealth(tc.obj) != plugin.Healthy
+			hasReason := p.HealthReason(tc.obj) != ""
+			if unhealthy != hasReason {
+				t.Errorf("biconditional violated: RowHealth != Healthy is %v but HealthReason != \"\" is %v",
+					unhealthy, hasReason)
+			}
+		})
+	}
+}
+
+// TestStatefulSetHealthCategory asserts the classification over the very same
+// fixtures RowHealth and HealthReason run on, so the three provably agree on
+// identical inputs. RowHealth's only verdict is a replica shortfall, so the
+// only category a StatefulSet can carry is the degraded-workload one.
+func TestStatefulSetHealthCategory(t *testing.T) {
+	p := New().(*Plugin)
+	for _, tc := range stsHealthFixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			want := plugin.CategoryWorkloadDegraded
+			if tc.wantHealth == plugin.Healthy {
+				want = ""
+			}
+			if got := p.HealthCategory(tc.obj); got != want {
+				t.Errorf("HealthCategory = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// TestStatefulSetHealthCategoryBiconditional pins the second half of the
+// triple's contract: RowHealth != Healthy exactly when HealthCategory != "".
+// "" means healthy, so a degraded StatefulSet returning it would vanish from
+// the issues queue rather than land under CategoryUnknown.
+func TestStatefulSetHealthCategoryBiconditional(t *testing.T) {
+	p := New().(*Plugin)
+	for _, tc := range stsHealthFixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			unhealthy := p.RowHealth(tc.obj) != plugin.Healthy
+			hasCategory := p.HealthCategory(tc.obj) != ""
+			if unhealthy != hasCategory {
+				t.Errorf("biconditional violated: RowHealth != Healthy is %v but HealthCategory != \"\" is %v",
+					unhealthy, hasCategory)
+			}
+		})
+	}
+}
+
+// healthStatefulSet builds a StatefulSet fixture whose spec and status maps are
+// attached verbatim, so each fixture controls exactly which fields exist. A nil
+// map omits that section entirely — an absent field is a different object shape
+// from an explicit 0, and only the absent case exercises GetInt64's miss path.
+func healthStatefulSet(spec, status map[string]any) *unstructured.Unstructured {
+	obj := map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "StatefulSet",
+		"metadata":   map[string]any{"name": "db", "namespace": "default"},
+	}
+	if spec != nil {
+		obj["spec"] = spec
+	}
+	if status != nil {
+		obj["status"] = status
+	}
+	return &unstructured.Unstructured{Object: obj}
+}
+
 func TestPluginDescribeDocument(t *testing.T) {
 	p := New()
 	obj := &unstructured.Unstructured{

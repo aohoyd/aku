@@ -1,6 +1,10 @@
 package plugin
 
-import "testing"
+import (
+	"testing"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+)
 
 func TestWorkloadHealth(t *testing.T) {
 	tests := []struct {
@@ -21,6 +25,46 @@ func TestWorkloadHealth(t *testing.T) {
 				t.Errorf("WorkloadHealth(%d, %d) = %v, want %v", tt.ready, tt.desired, got, tt.want)
 			}
 		})
+	}
+}
+
+// reporterOnly implements HealthReporter but NOT HealthReasoner — the shape a
+// plugin has today, before it gains a reason string.
+type reporterOnly struct{}
+
+func (reporterOnly) RowHealth(_ *unstructured.Unstructured) Health { return Error }
+
+// reporterAndReasoner implements both, the shape the issues queue requires: a
+// row is only listed when RowHealth is non-Healthy, and its REASON cell comes
+// from HealthReason, so the two must be carried by the same plugin.
+type reporterAndReasoner struct {
+	reporterOnly
+}
+
+func (reporterAndReasoner) HealthReason(_ *unstructured.Unstructured) string {
+	return "CrashLoopBackOff"
+}
+
+// TestHealthReasonerTypeAssertion pins that HealthReasoner is an independent
+// optional interface discovered by type assertion (never registered), so a
+// plugin can report health without reporting a reason and callers must probe for
+// each separately.
+func TestHealthReasonerTypeAssertion(t *testing.T) {
+	var reporter any = reporterOnly{}
+	if _, ok := reporter.(HealthReporter); !ok {
+		t.Error("reporterOnly should satisfy HealthReporter")
+	}
+	if _, ok := reporter.(HealthReasoner); ok {
+		t.Error("reporterOnly should NOT satisfy HealthReasoner")
+	}
+
+	var both any = reporterAndReasoner{}
+	r, ok := both.(HealthReasoner)
+	if !ok {
+		t.Fatal("reporterAndReasoner should satisfy HealthReasoner")
+	}
+	if got := r.HealthReason(nil); got != "CrashLoopBackOff" {
+		t.Errorf("HealthReason = %q, want %q", got, "CrashLoopBackOff")
 	}
 }
 

@@ -14,6 +14,14 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
+var (
+	_ plugin.ResourcePlugin    = (*Plugin)(nil)
+	_ plugin.DrillDowner       = (*Plugin)(nil)
+	_ plugin.HealthReporter    = (*Plugin)(nil)
+	_ plugin.HealthReasoner    = (*Plugin)(nil)
+	_ plugin.HealthCategorizer = (*Plugin)(nil)
+)
+
 var gvr = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "persistentvolumeclaims"}
 
 // Plugin implements plugin.ResourcePlugin for Kubernetes PersistentVolumeClaims.
@@ -117,6 +125,71 @@ func (p *Plugin) DrillDown(cl plugin.Cluster, obj *unstructured.Unstructured) (p
 	store.Subscribe(workload.PodsGVR, obj.GetNamespace())
 	pods := workload.FindPodsByVolumeClaim(store, obj.GetNamespace(), obj.GetName())
 	return pp, pods
+}
+
+// RowHealth reports the health of a PersistentVolumeClaim row for table tinting.
+// A "Lost" claim has lost its bound volume and needs intervention, so it is
+// Error; "Pending" is a claim still waiting on a volume — normal for a few
+// seconds, a stuck StorageClass or unschedulable topology after that — so it is
+// a Warning.
+//
+// Every other phase, including a missing one and any phase this build has never
+// heard of, is deliberately Healthy: an unrecognized value is not evidence of
+// failure, and tinting what cannot be classified would train the eye to ignore
+// the tint on claims that really are broken.
+func (p *Plugin) RowHealth(obj *unstructured.Unstructured) plugin.Health {
+	phase, _, _ := unstructured.NestedString(obj.Object, "status", "phase")
+	switch phase {
+	case "Lost":
+		return plugin.Error
+	case "Pending":
+		return plugin.Warning
+	default:
+		return plugin.Healthy
+	}
+}
+
+// HealthReason implements plugin.HealthReasoner, reporting the phase that made
+// the claim unhealthy. It switches on RowHealth rather than re-reading the phase
+// against its own list, so the two can never disagree about whether a claim is
+// broken — a new phase added to RowHealth gets a reason for free.
+func (p *Plugin) HealthReason(obj *unstructured.Unstructured) string {
+	if p.RowHealth(obj) == plugin.Healthy {
+		return ""
+	}
+	phase, _, _ := unstructured.NestedString(obj.Object, "status", "phase")
+	return phase
+}
+
+// HealthCategory implements plugin.HealthCategorizer. Unlike the workload
+// kinds, a PVC's two failure phases are genuinely different problems — never
+// bound versus bound and then lost — so each gets its own category rather than
+// one shared storage family.
+//
+// It classifies HealthReason's output rather than re-reading status.phase, so
+// the three can never disagree: the reason IS the phase, and it is non-empty
+// exactly when RowHealth is non-Healthy.
+func (p *Plugin) HealthCategory(obj *unstructured.Unstructured) plugin.Category {
+	return pvcCategory(p.HealthReason(obj))
+}
+
+// pvcCategory maps a PVC phase to its family. The empty phase is the healthy
+// answer, since HealthReason only produces one for a claim RowHealth already
+// called broken. Anything else is CategoryUnknown rather than "": that branch
+// is unreachable while this switch and RowHealth agree on the phase list, and
+// it exists so that adding a phase to RowHealth alone degrades to an
+// unclassified row instead of silently dropping a broken claim from the queue.
+func pvcCategory(phase string) plugin.Category {
+	switch phase {
+	case "":
+		return ""
+	case "Pending":
+		return plugin.CategoryPVCPending
+	case "Lost":
+		return plugin.CategoryPVCLost
+	default:
+		return plugin.CategoryUnknown
+	}
 }
 
 // toPVC converts an unstructured object to a typed corev1.PersistentVolumeClaim.

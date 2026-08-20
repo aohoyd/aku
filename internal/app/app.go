@@ -428,16 +428,30 @@ func New(mgr *cluster.Manager, keymap *config.Keymap, cfg *config.Config, notify
 			ns = defaultNs
 		}
 		a.layout.AddSplit(spec.Plugin, ns, startupContext)
-		if startupStore != nil {
-			objs := startupStore.Subscribe(spec.Plugin.GVR(), ns)
+		// Ask the plugin for its own rows first, exactly as the `g <resource>`
+		// path (subscribeAndPopulate) does. A synthetic _ktui GVR names no real
+		// resource, so subscribing to it would start an informer that can only
+		// fail — and a ClusterPopulating plugin NEEDS this call, because it is
+		// what subscribes the GVRs it scans; without it no ResourceUpdatedMsg
+		// would ever arrive and an `aku -r issues` pane would stay empty forever.
+		// A PopulateUnavailable startup pane (a ClusterPopulating plugin that could
+		// not scan yet) still counts as seeded: it must NOT fall through to the
+		// store branch below and subscribe its synthetic GVR. Pushing its nil rows
+		// into the brand-new, still-empty pane is a no-op, and the first
+		// ResourceUpdatedMsg refreshes it.
+		objs, st := plugin.Populate(spec.Plugin, startup, ns)
+		seed := st.Supplies()
+		if !seed && startupStore != nil {
+			objs = startupStore.Subscribe(spec.Plugin.GVR(), ns)
 			// A pinned (static, client-less) store has no informer, so the async
 			// ResourceUpdatedMsg that fills live panes never fires. Seed the pane
 			// synchronously from Subscribe's return instead, otherwise the initial
 			// manifest view renders empty even though the cache is populated.
-			if mgr.IsPinned(startupContext) {
-				if split := a.layout.SplitAt(i); split != nil {
-					split.SetObjects(objs)
-				}
+			seed = mgr.IsPinned(startupContext)
+		}
+		if seed {
+			if split := a.layout.SplitAt(i); split != nil {
+				split.SetObjects(objs)
 			}
 		}
 		if i == 0 {
@@ -902,6 +916,10 @@ func (a App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.layout.UpdateSplitObjects(p, msg.Namespace, msg.Context, objs)
 			}
 		}
+		// Re-scan panes whose rows are derived from other kinds' caches (the issues
+		// queue). Runs for every update, including ones whose GVR resolves to no
+		// plugin above, since a ClusterPopulating pane's rows never match msg.GVR.
+		a = a.refreshClusterPopulatingSplits(msg.Context)
 		// Refresh drill-down child views when relevant resources update
 		a.refreshDrillDownSplits(msg.GVR, msg.Namespace)
 		// Detect resource identity change at cursor and refresh immediately.
@@ -1400,7 +1418,10 @@ func (a App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 //   - toShell bytes are written to the pane's session (best-effort; a write to
 //     a torn-down session is ignored).
 //   - a PaneCommand is translated to the same layout actions the app already
-//     exposes: Focus{Left,Up}→FocusPrev, Focus{Right,Down}→FocusNext,
+//     exposes: PaneCmdFocus{Left,Right,Up,Down} dispatch the app's own
+//     focus-{left,right,up,down} commands — the very ones the captured
+//     shift+arrow bindings run — so the prefix path and the trie path stay in
+//     lockstep (orientation-aware, and able to reach the detail panel);
 //     Close→closeFocusedTerminal, Scroll{Up,Down}→pane scrollback by one page.
 func (a App) routeTerminalKey(tp *ui.TerminalPane, msg tea.KeyPressMsg) (handled bool, model tea.Model, cmd tea.Cmd) {
 	consumed, toShell, paneCmd := tp.HandleKey(msg, a.config.TerminalPrefix(), a.bindingSet.IsCaptured)
@@ -1416,18 +1437,16 @@ func (a App) routeTerminalKey(tp *ui.TerminalPane, msg tea.KeyPressMsg) (handled
 
 	var outCmd tea.Cmd
 	switch paneCmd {
-	case ui.PaneCmdFocusLeft, ui.PaneCmdFocusUp:
-		a.layout.FocusPrev()
-		a.syncTerminalSizes()
-		// Keep the status bar context badge in sync after a prefix-nav focus move,
-		// mirroring the trie focus path (executeCommand's focus-left/up).
-		a = a.syncStatusBarContext()
-	case ui.PaneCmdFocusRight, ui.PaneCmdFocusDown:
-		a.layout.FocusNext()
-		a.syncTerminalSizes()
-		// Keep the status bar context badge in sync after a prefix-nav focus move,
-		// mirroring the trie focus path (executeCommand's focus-right/down).
-		a = a.syncStatusBarContext()
+	case ui.PaneCmdFocusLeft, ui.PaneCmdFocusRight, ui.PaneCmdFocusUp, ui.PaneCmdFocusDown:
+		moved, focusCmd := a.executeCommand(paneFocusCommand(paneCmd))
+		// executeCommand's focus-* arms already reset the trie and resync the
+		// context badge, detail panel, log panel and hints; only the terminal
+		// resize is missing (zoom follows focus, which resizes terminal panes).
+		if app, ok := moved.(App); ok {
+			app.syncTerminalSizes()
+			return true, app, focusCmd
+		}
+		return true, moved, focusCmd
 	case ui.PaneCmdClose:
 		a, outCmd = a.closeFocusedTerminal()
 	case ui.PaneCmdScrollUp:
@@ -1439,6 +1458,25 @@ func (a App) routeTerminalKey(tp *ui.TerminalPane, msg tea.KeyPressMsg) (handled
 	}
 
 	return true, a, outCmd
+}
+
+// paneFocusCommand maps a directional PaneCommand to the app command string the
+// captured shift+arrow bindings run, so ctrl+a h/j/k/l and shift+left/down/up/
+// right take the identical, orientation-aware code path. Non-directional
+// commands never reach here and map to "" (an unknown command executeCommand
+// ignores).
+func paneFocusCommand(cmd ui.PaneCommand) string {
+	switch cmd {
+	case ui.PaneCmdFocusLeft:
+		return "focus-left"
+	case ui.PaneCmdFocusRight:
+		return "focus-right"
+	case ui.PaneCmdFocusUp:
+		return "focus-up"
+	case ui.PaneCmdFocusDown:
+		return "focus-down"
+	}
+	return ""
 }
 
 // terminalScrollPageLines is the number of lines a prefix-pgup/pgdown scrolls a
@@ -1775,6 +1813,18 @@ func (a App) refreshDetailPanelOpts(preserve bool) (App, tea.Cmd) {
 			ns = focused.Namespace()
 		}
 		gvr := p.GVR()
+		// Events are matched by (Kind, name, namespace), so a pane whose rows are
+		// proxies for other objects — the issues queue, whose GVR is synthetic and
+		// whose row name is a composite — must redirect the lookup at the resource the
+		// row is actually about, or discovery resolves no Kind and the events block
+		// below is skipped entirely. Resolved out here beside gvr, because describeCmd
+		// runs on another goroutine and may only read captured values.
+		eventName := selCopy.GetName()
+		if es, ok := p.(plugin.EventSubject); ok {
+			if subjGVR, subjName, ok := es.EventSubject(selCopy); ok {
+				gvr, eventName = subjGVR, subjName
+			}
+		}
 		cl := a.clusterFor(focused)
 		store := plugin.StoreOf(cl)
 		discovery := plugin.DiscoveryOf(cl)
@@ -1800,7 +1850,7 @@ func (a App) refreshDetailPanelOpts(preserve bool) (App, tea.Cmd) {
 				if kind, ok := discovery.KindForGVR(gvr); ok {
 					store.Subscribe(eventsGVR, ns)
 					allEvents := store.List(eventsGVR, ns)
-					events = render.RenderEvents(allEvents, kind, selCopy.GetName(), ns)
+					events = render.RenderEvents(allEvents, kind, eventName, ns)
 				}
 			}
 			return msgs.DescribeLoadedMsg{Content: content, Events: events, Gen: gen, Err: err}
@@ -2056,17 +2106,87 @@ func (a App) setStatusBarContext(ctx string) App {
 }
 
 // refreshSelfPopulatingSplits re-polls every open split whose plugin name
-// matches resource and is SelfPopulating, pushing its current Objects() into the
+// matches resource and populates itself, pushing its current rows into the
 // pane. Used to force synthetic resources (portforwards, aku-messages, …) to
 // re-render when their backing model changes outside the informer path.
+// Rows come from plugin.Populate, so a ClusterPopulating plugin is re-scanned
+// against its own pane's cluster and namespace rather than a shared global list —
+// and a PopulateUnavailable answer from one leaves the pane's current rows alone
+// rather than blanking it.
 func (a App) refreshSelfPopulatingSplits(resource string) App {
 	for i := range a.layout.SplitCount() {
 		split := a.layout.SplitAt(i)
 		if split != nil && split.Plugin().Name() == resource {
-			if sp, ok := split.Plugin().(plugin.SelfPopulating); ok {
-				split.SetObjects(sp.Objects())
+			if objs, st := plugin.Populate(split.Plugin(), a.clusterFor(split), split.EffectiveNamespace()); st == plugin.PopulateRows {
+				split.SetObjects(objs)
 			}
 		}
+	}
+	return a
+}
+
+// refreshClusterPopulatingSplits re-scans every open split on ctxName whose
+// plugin is plugin.ClusterPopulating, pushing the fresh rows into the pane. This
+// is what makes such a view live: its rows are derived from OTHER kinds' informer
+// caches, so its own GVR never appears on a ResourceUpdatedMsg and the layout's
+// GVR-matched UpdateSplitObjects can never repaint it. Without this call an
+// issues pane would show whatever its first scan returned — almost always empty,
+// since the informers it starts have not synced yet — and never update again.
+//
+// Context matching is strict equality, mirroring UpdateSplitObjects: an update
+// from one cluster must never re-scan a pane pinned to another, and a pane with
+// an empty context matches nothing.
+//
+// It re-scans on ANY updated GVR rather than only the kinds the plugin actually
+// reads, deliberately: a scan is an in-memory pass over already-cached store
+// buckets that makes zero API calls, and the store's 50 ms debouncer
+// (`NewDebouncer(50*time.Millisecond, s.doNotify)`, internal/k8s/store.go)
+// already coalesces informer bursts before any message reaches here. It is not
+// CPU-free — every cached object costs the owning kind's RowHealth AND its
+// HealthReason (issues.collect builds both as struct fields and only then asks
+// Finding.Valid, so HealthReason runs on healthy objects too), and for pods that
+// means a deep copy and a reflection-based decode of the pod status per call: two
+// for a healthy pod, five for an unhealthy one, plus one typed corev1.Pod decode
+// in MissingRefs. It is still bounded by the cached object count and needs no
+// network. A ScannedGVRs() interface to filter on was considered and rejected —
+// extra plugin surface for no measurable gain.
+//
+// A nil scan result — plugin.PopulateUnavailable, which is how plugin.Populate
+// reports it — leaves the pane exactly as it is. nil means the plugin could
+// not scan at all (no cluster in the manager, a store swapped out mid-re-dial, a
+// degraded connection), which is "no data yet" rather than "nothing is broken", so
+// blanking a pane that currently shows rows would report a healthy cluster while
+// resources are on fire; the next ResourceUpdatedMsg retries. This matches
+// refreshParentWardSplit/refreshNodeWardSplit, which return without SetObjects on
+// an unresolvable source, and deliberately differs from the child-ward drill path,
+// which DOES push an empty child set — there, "zero children" is a real answer from
+// a working store. A successful scan with no findings must therefore return a
+// non-nil empty slice (see issues.ObjectsFor), which clears the pane as it should.
+//
+// Splits currently in a drill-down are skipped: their content is owned by
+// refreshDrillDownSplits, which runs on this same message, and the two paths must
+// not fight over one pane. That guard is belt-and-braces — after PushNav a
+// drilled split's Plugin() is the CHILD plugin (pods/nodes/pvc), so the
+// ClusterPopulating assertion below would already fail — but the clobber it
+// prevents would be silent, so it stays explicit.
+func (a App) refreshClusterPopulatingSplits(ctxName string) App {
+	for i := range a.layout.SplitCount() {
+		split := a.layout.SplitAt(i)
+		if split == nil || split.Context() != ctxName || split.InDrillDown() {
+			continue
+		}
+		// The type assert is the FILTER (which panes this refresh owns); the rows
+		// themselves come from plugin.Populate like every other populate site, so
+		// the nil-vs-empty contract is applied in one place rather than re-derived
+		// here.
+		if _, ok := split.Plugin().(plugin.ClusterPopulating); !ok {
+			continue
+		}
+		objs, st := plugin.Populate(split.Plugin(), a.clusterFor(split), split.EffectiveNamespace())
+		if st != plugin.PopulateRows {
+			continue
+		}
+		split.SetObjects(objs)
 	}
 	return a
 }
@@ -2499,20 +2619,28 @@ func (a App) refreshDrillDownSplit(split *ui.ResourceList) {
 // produced from — the parent for a child-ward (Enter) frame, the child for a
 // parent-ward (Backspace) frame, or the source pod for a node-ward (gN/oN)
 // frame. All are identified the same way: by name+kind+apiVersion among
-// snap.Plugin's SelfPopulating objects, or by UID within snap.Plugin's store
-// bucket. snap.Plugin is the frame's source plugin (the parent plugin for
-// child-ward, the child plugin for parent-ward, the pods plugin for node-ward).
+// snap.Plugin's self-supplied rows (plugin.Populate), or by UID within
+// snap.Plugin's store bucket. snap.Plugin is the frame's source plugin (the
+// parent plugin for child-ward, the child plugin for parent-ward, the pods
+// plugin for node-ward).
 //
 // The store bucket is keyed by snap.Namespace — the SAVED namespace of the
 // source view — not split.Namespace(). On a live cluster the source object only
 // lives in its own-namespace bucket; in all-namespaces mode (snap.Namespace=="")
 // the informer watches every namespace into the "" bucket, so List(gvr,"") finds
 // it. Cluster-scoped sources always read the "" bucket. UID is globally unique,
-// so the bucket scan cannot return a wrong object. Returns nil when the source
-// cannot currently be resolved (e.g. the bucket isn't synced yet).
+// so the bucket scan cannot return a wrong object. snap.Namespace is likewise
+// what a ClusterPopulating source is re-scanned with, so both halves of this
+// function agree on which namespace the source view was showing. Returns nil
+// when the source cannot currently be resolved (e.g. the bucket isn't synced
+// yet).
 func (a App) resolveSnapSourceObject(cl plugin.Cluster, snap ui.NavSnapshot) *unstructured.Unstructured {
-	if sp, ok := snap.Plugin.(plugin.SelfPopulating); ok {
-		for _, obj := range sp.Objects() {
+	// Supplies(), not PopulateRows: a degraded (PopulateUnavailable) source plugin
+	// has no rows to match against, but it must not fall through to the store scan
+	// below either — its GVR is synthetic and would find nothing anyway. Returning
+	// nil is the honest answer, and the caller retries on the next tick.
+	if objs, st := plugin.Populate(snap.Plugin, cl, snap.Namespace); st.Supplies() {
+		for _, obj := range objs {
 			if obj.GetName() == snap.ParentName &&
 				(snap.ParentKind == "" || obj.GetKind() == snap.ParentKind) &&
 				(snap.ParentAPIVersion == "" || obj.GetAPIVersion() == snap.ParentAPIVersion) {

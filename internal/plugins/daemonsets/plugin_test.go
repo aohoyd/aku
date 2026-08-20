@@ -184,6 +184,160 @@ func TestPluginRowHealth(t *testing.T) {
 	}
 }
 
+// dsHealthFixture is one row of the RowHealth/HealthReason/HealthCategory truth
+// table. There is no wantCategory field: every non-Healthy DaemonSet is
+// CategoryWorkloadDegraded, so wantHealth alone determines it.
+type dsHealthFixture struct {
+	name       string
+	obj        *unstructured.Unstructured
+	wantHealth plugin.Health
+	wantReason string
+}
+
+// dsHealthFixtures is shared by the health, reason and biconditional tests so
+// all three provably run over the same inputs — the biconditional is only
+// meaningful over fixtures whose health *and* reason are independently asserted.
+var dsHealthFixtures = []dsHealthFixture{
+	{
+		name: "ready below desired",
+		obj: healthDaemonSet(map[string]any{
+			"desiredNumberScheduled": int64(5),
+			"numberReady":            int64(2),
+		}),
+		wantHealth: plugin.Warning,
+		wantReason: "2/5 ready",
+	},
+	{
+		name: "fully ready",
+		obj: healthDaemonSet(map[string]any{
+			"desiredNumberScheduled": int64(3),
+			"numberReady":            int64(3),
+		}),
+		wantHealth: plugin.Healthy,
+		wantReason: "",
+	},
+	{
+		// No node matches the selector, so nothing is expected to run — that is
+		// not a failure and must stay reasonless.
+		name: "desired zero",
+		obj: healthDaemonSet(map[string]any{
+			"desiredNumberScheduled": int64(0),
+			"numberReady":            int64(0),
+		}),
+		wantHealth: plugin.Healthy,
+		wantReason: "",
+	},
+	{
+		// status.numberReady is omitted entirely, not zeroed — the shape a
+		// DaemonSet reports before its first pod becomes ready. An explicit 0 is
+		// a different object shape, and this is the one GetInt64 must survive.
+		name:       "number ready absent",
+		obj:        healthDaemonSet(map[string]any{"desiredNumberScheduled": int64(3)}),
+		wantHealth: plugin.Warning,
+		wantReason: "0/3 ready",
+	},
+	{
+		// No status at all: desired reads 0, so this is Healthy and must stay
+		// reasonless rather than panicking on the missing fields.
+		name:       "missing status",
+		obj:        healthDaemonSet(nil),
+		wantHealth: plugin.Healthy,
+		wantReason: "",
+	},
+}
+
+func TestDaemonSetRowHealthFixtures(t *testing.T) {
+	p := New().(*Plugin)
+	for _, tc := range dsHealthFixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := p.RowHealth(tc.obj); got != tc.wantHealth {
+				t.Errorf("RowHealth = %v, want %v", got, tc.wantHealth)
+			}
+		})
+	}
+}
+
+func TestDaemonSetHealthReason(t *testing.T) {
+	p := New().(*Plugin)
+	for _, tc := range dsHealthFixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := p.HealthReason(tc.obj); got != tc.wantReason {
+				t.Errorf("HealthReason = %q, want %q", got, tc.wantReason)
+			}
+		})
+	}
+}
+
+// TestDaemonSetHealthBiconditional pins the contract the issues queue rests on:
+// RowHealth != Healthy exactly when HealthReason != "". A drift here ships as a
+// blank REASON cell or a broken DaemonSet silently missing from the queue.
+func TestDaemonSetHealthBiconditional(t *testing.T) {
+	p := New().(*Plugin)
+	for _, tc := range dsHealthFixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			unhealthy := p.RowHealth(tc.obj) != plugin.Healthy
+			hasReason := p.HealthReason(tc.obj) != ""
+			if unhealthy != hasReason {
+				t.Errorf("biconditional violated: RowHealth != Healthy is %v but HealthReason != \"\" is %v",
+					unhealthy, hasReason)
+			}
+		})
+	}
+}
+
+// TestDaemonSetHealthCategory asserts the classification over the very same
+// fixtures RowHealth and HealthReason run on, so the three provably agree on
+// identical inputs. RowHealth's only verdict is a ready shortfall, so the only
+// category a DaemonSet can carry is the degraded-workload one.
+func TestDaemonSetHealthCategory(t *testing.T) {
+	p := New().(*Plugin)
+	for _, tc := range dsHealthFixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			want := plugin.CategoryWorkloadDegraded
+			if tc.wantHealth == plugin.Healthy {
+				want = ""
+			}
+			if got := p.HealthCategory(tc.obj); got != want {
+				t.Errorf("HealthCategory = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// TestDaemonSetHealthCategoryBiconditional pins the second half of the triple's
+// contract: RowHealth != Healthy exactly when HealthCategory != "". "" means
+// healthy, so a degraded DaemonSet returning it would vanish from the issues
+// queue rather than land under CategoryUnknown.
+func TestDaemonSetHealthCategoryBiconditional(t *testing.T) {
+	p := New().(*Plugin)
+	for _, tc := range dsHealthFixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			unhealthy := p.RowHealth(tc.obj) != plugin.Healthy
+			hasCategory := p.HealthCategory(tc.obj) != ""
+			if unhealthy != hasCategory {
+				t.Errorf("biconditional violated: RowHealth != Healthy is %v but HealthCategory != \"\" is %v",
+					unhealthy, hasCategory)
+			}
+		})
+	}
+}
+
+// healthDaemonSet builds a DaemonSet fixture whose status map is attached
+// verbatim, so each fixture controls exactly which fields exist. A nil map omits
+// status entirely — an absent field is a different object shape from an explicit
+// 0, and only the absent case exercises GetInt64's miss path.
+func healthDaemonSet(status map[string]any) *unstructured.Unstructured {
+	obj := map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "DaemonSet",
+		"metadata":   map[string]any{"name": "agent", "namespace": "default"},
+	}
+	if status != nil {
+		obj["status"] = status
+	}
+	return &unstructured.Unstructured{Object: obj}
+}
+
 func TestPluginDescribeDocument(t *testing.T) {
 	p := New()
 	obj := &unstructured.Unstructured{

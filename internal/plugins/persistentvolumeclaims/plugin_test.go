@@ -159,6 +159,160 @@ func TestPVCDrillDownNilStore(t *testing.T) {
 	}
 }
 
+// healthFixture is one row of the RowHealth/HealthReason/HealthCategory truth
+// table. An empty phase means the PVC carries no status.phase at all.
+type healthFixture struct {
+	name         string
+	phase        string
+	wantHealth   plugin.Health
+	wantReason   string
+	wantCategory plugin.Category
+}
+
+// healthFixtures is shared by the health, reason and biconditional tests so all
+// three provably run over the same inputs.
+var healthFixtures = []healthFixture{
+	{
+		name:         "bound",
+		phase:        "Bound",
+		wantHealth:   plugin.Healthy,
+		wantReason:   "",
+		wantCategory: "",
+	},
+	{
+		name:         "pending",
+		phase:        "Pending",
+		wantHealth:   plugin.Warning,
+		wantReason:   "Pending",
+		wantCategory: plugin.CategoryPVCPending,
+	},
+	{
+		name:         "lost",
+		phase:        "Lost",
+		wantHealth:   plugin.Error,
+		wantReason:   "Lost",
+		wantCategory: plugin.CategoryPVCLost,
+	},
+	{
+		// Do not tint what cannot be classified.
+		name:         "missing phase",
+		phase:        "",
+		wantHealth:   plugin.Healthy,
+		wantReason:   "",
+		wantCategory: "",
+	},
+	{
+		// A phase this build has never heard of is not evidence of failure.
+		name:         "unknown future phase",
+		phase:        "Reconstructing",
+		wantHealth:   plugin.Healthy,
+		wantReason:   "",
+		wantCategory: "",
+	},
+}
+
+func TestPVCRowHealth(t *testing.T) {
+	p := &Plugin{}
+	for _, tc := range healthFixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := makeHealthPVC(tc.phase)
+			if got := p.RowHealth(obj); got != tc.wantHealth {
+				t.Errorf("RowHealth = %v, want %v", got, tc.wantHealth)
+			}
+		})
+	}
+}
+
+func TestPVCHealthReason(t *testing.T) {
+	p := &Plugin{}
+	for _, tc := range healthFixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := makeHealthPVC(tc.phase)
+			if got := p.HealthReason(obj); got != tc.wantReason {
+				t.Errorf("HealthReason = %q, want %q", got, tc.wantReason)
+			}
+		})
+	}
+}
+
+// TestPVCHealthBiconditional pins the contract the issues queue rests on:
+// RowHealth != Healthy exactly when HealthReason != "". A drift here ships as a
+// blank REASON cell or a broken PVC silently missing from the queue.
+func TestPVCHealthBiconditional(t *testing.T) {
+	p := &Plugin{}
+	for _, tc := range healthFixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := makeHealthPVC(tc.phase)
+			unhealthy := p.RowHealth(obj) != plugin.Healthy
+			hasReason := p.HealthReason(obj) != ""
+			if unhealthy != hasReason {
+				t.Errorf("biconditional violated: RowHealth != Healthy is %v but HealthReason != \"\" is %v", unhealthy, hasReason)
+			}
+		})
+	}
+}
+
+// TestPVCHealthCategory asserts the classification over the very same fixtures
+// RowHealth and HealthReason run on, so the three provably agree on identical
+// inputs. Unlike the workload kinds, a PVC's two failure phases are genuinely
+// different problems — unbound versus lost volume — so each gets its own
+// category and the fixture table carries the expectation per row.
+func TestPVCHealthCategory(t *testing.T) {
+	p := &Plugin{}
+	for _, tc := range healthFixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := makeHealthPVC(tc.phase)
+			if got := p.HealthCategory(obj); got != tc.wantCategory {
+				t.Errorf("HealthCategory = %q, want %q", got, tc.wantCategory)
+			}
+		})
+	}
+}
+
+// TestPVCHealthCategoryBiconditional pins the second half of the triple's
+// contract: RowHealth != Healthy exactly when HealthCategory != "". "" means
+// healthy, so a broken claim returning it would vanish from the issues queue
+// rather than land under CategoryUnknown.
+func TestPVCHealthCategoryBiconditional(t *testing.T) {
+	p := &Plugin{}
+	for _, tc := range healthFixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := makeHealthPVC(tc.phase)
+			unhealthy := p.RowHealth(obj) != plugin.Healthy
+			hasCategory := p.HealthCategory(obj) != ""
+			if unhealthy != hasCategory {
+				t.Errorf("biconditional violated: RowHealth != Healthy is %v but HealthCategory != \"\" is %v", unhealthy, hasCategory)
+			}
+		})
+	}
+}
+
+// TestPVCHealthCategoryUnrecognizedBrokenPhase pins the fallback: if RowHealth
+// ever learns a new broken phase and this switch is not updated with it, the
+// claim must land under CategoryUnknown rather than "" — "" means healthy and
+// would drop a genuinely broken claim out of the queue silently. Asserted
+// against the mapping helper because no fixture can produce the state while
+// RowHealth and this switch agree on the phase list.
+func TestPVCHealthCategoryUnrecognizedBrokenPhase(t *testing.T) {
+	if got := pvcCategory("SomeFuturePhase"); got != plugin.CategoryUnknown {
+		t.Errorf("pvcCategory(unrecognized) = %q, want %q", got, plugin.CategoryUnknown)
+	}
+}
+
+// makeHealthPVC builds a PVC fixture with the given status.phase. An empty phase
+// omits status entirely, exercising the missing-field path.
+func makeHealthPVC(phase string) *unstructured.Unstructured {
+	obj := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "PersistentVolumeClaim",
+		"metadata":   map[string]any{"name": "data-pvc", "namespace": "default"},
+	}
+	if phase != "" {
+		obj["status"] = map[string]any{"phase": phase}
+	}
+	return &unstructured.Unstructured{Object: obj}
+}
+
 func makePVC(name, phase, volumeName, capacity string, accessModes []string, storageClass string) *unstructured.Unstructured {
 	modes := make([]any, len(accessModes))
 	for i, m := range accessModes {

@@ -423,6 +423,9 @@ func overlayExitBanner(content, banner string, innerWidth int) string {
 //
 // Behavior:
 //
+//	not focused   → handled=false. The App routes keys by focusIdx alone, so a
+//	                 blurred pane can still be the focused split (the detail
+//	                 panel holds input); keys must reach the App, not the shell.
 //	exited        → handled=false (pane is now a normal closeable split; the App
 //	                 owns close/focus). Keys never reach a dead shell.
 //	modeTyping    → prefix key flips to modeNav (handled, no bytes);
@@ -430,16 +433,25 @@ func overlayExitBanner(content, banner string, innerWidth int) string {
 //	                 trie can act on it (the viewport is NOT snapped to bottom);
 //	                 any other key is encoded to terminal bytes (handled).
 //	modeNav       → the key is interpreted as a command, then mode→typing:
-//	                 prefix prefix → send one literal prefix byte to the shell
-//	                 h / left      → PaneCmdFocusLeft
-//	                 l / right     → PaneCmdFocusRight
-//	                 k / up        → PaneCmdFocusUp
-//	                 j / down      → PaneCmdFocusDown
+//	                 prefix prefix          → send one literal prefix byte
+//	                 h / left / shift+left  → PaneCmdFocusLeft
+//	                 l / right / shift+right→ PaneCmdFocusRight
+//	                 k / up / shift+up      → PaneCmdFocusUp
+//	                 j / down / shift+down  → PaneCmdFocusDown
 //	                 pgup          → PaneCmdScrollUp
 //	                 pgdown        → PaneCmdScrollDown
 //	                 x             → PaneCmdClose
 //	                 (any other)   → no-op (consumed, returns to typing)
 func (t *TerminalPane) HandleKey(msg tea.KeyPressMsg, prefix string, isCaptured func(string) bool) (handled bool, toShell []byte, cmd PaneCommand) {
+	// A blurred pane owns no input. The App dispatches on the focused SPLIT
+	// (layout.FocusedPane, i.e. focusIdx) and cannot see focusTarget, so a
+	// terminal split whose detail panel took focus would otherwise keep writing
+	// every keystroke to the remote shell while its cursor and border say
+	// otherwise. reconcileFocus is the single source of truth for this flag and
+	// already accounts for the right panel being hidden.
+	if !t.focused {
+		return false, nil, PaneCmdNone
+	}
 	// A dead shell is just a normal split — let the App handle every key.
 	if t.exited {
 		return false, nil, PaneCmdNone
@@ -472,14 +484,18 @@ func (t *TerminalPane) HandleKey(msg tea.KeyPressMsg, prefix string, isCaptured 
 		return true, encodeKey(msg), PaneCmdNone
 	}
 
+	// The shift+arrow spellings are accepted alongside the bare ones so the
+	// prefix does not have to be released to use the same keys that move focus
+	// globally: a held shift over ctrl+a h/j/k/l is the natural way to type this,
+	// and without them the key hits the default arm and is silently eaten.
 	switch key {
-	case "h", "left":
+	case "h", "left", "shift+left":
 		return true, nil, PaneCmdFocusLeft
-	case "l", "right":
+	case "l", "right", "shift+right":
 		return true, nil, PaneCmdFocusRight
-	case "k", "up":
+	case "k", "up", "shift+up":
 		return true, nil, PaneCmdFocusUp
-	case "j", "down":
+	case "j", "down", "shift+down":
 		return true, nil, PaneCmdFocusDown
 	case "pgup":
 		return true, nil, PaneCmdScrollUp
@@ -493,13 +509,15 @@ func (t *TerminalPane) HandleKey(msg tea.KeyPressMsg, prefix string, isCaptured 
 	}
 }
 
-// HandlePaste encodes pasted text for the shell. It returns nil for a dead pane
-// or empty paste. When the remote program has bracketed-paste mode on it wraps the
+// HandlePaste encodes pasted text for the shell. It returns nil for a blurred
+// pane (same reason as HandleKey: the App routes by focusIdx alone, so the
+// detail panel may hold input while this is the focused split), a dead pane,
+// or an empty paste. When the remote program has bracketed-paste mode on it wraps the
 // text in ESC[200~…ESC[201~ (so the shell's line editor treats it as one paste and
 // does not auto-execute embedded newlines); otherwise the raw bytes are sent, as if
 // typed. Like HandleKey, any paste snaps the viewport back to the live bottom.
 func (t *TerminalPane) HandlePaste(text string) []byte {
-	if t.exited || text == "" {
+	if !t.focused || t.exited || text == "" {
 		return nil
 	}
 	t.scrollOffset = 0

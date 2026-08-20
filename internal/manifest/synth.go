@@ -134,6 +134,34 @@ func markDaemonSetHealthy(ds *unstructured.Unstructured) {
 	}
 }
 
+// markNodeHealthy stamps a Ready=True condition onto a declared Node that has no
+// status.conditions at all, so a hand-written Node manifest renders Ready instead
+// of Unknown. Pre-existing conditions (including an explicit empty list) are
+// preserved.
+//
+// Nodes are the one kind where the absence of status is not merely cosmetic: the
+// nodes plugin's nodeReadyStatus collapses "no Ready condition" to "Unknown" and
+// RowHealth calls that Error — correctly for a live cluster, where a node with no
+// Ready condition really is broken, but a static manifest has no kubelet to report
+// one, so every declared Node would tint red and enter the issues queue with reason
+// "Unknown". Normalising here rather than weakening the plugin keeps the live
+// classification intact, and matches how markPodHealthy/markDeploymentHealthy/…
+// treat the other kinds.
+func markNodeHealthy(node *unstructured.Unstructured) {
+	if _, found, _ := unstructured.NestedSlice(node.Object, "status", "conditions"); found {
+		return
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	_ = unstructured.SetNestedSlice(node.Object, []any{map[string]any{
+		"type":               "Ready",
+		"status":             "True",
+		"reason":             "KubeletReady",
+		"message":            "kubelet is posting ready status",
+		"lastHeartbeatTime":  now,
+		"lastTransitionTime": now,
+	}}, "status", "conditions")
+}
+
 // clusterScopedKinds is a static set of well-known cluster-scoped Kinds.
 //
 // Heuristic: we have no live discovery to ask whether a Kind is namespaced, so
@@ -222,10 +250,16 @@ func assignNamespaces(objs []*unstructured.Unstructured, defaultNS string) []*un
 // it lacks one) so children can reference it, and every fabricated object is
 // tagged with SourceAnnotation="synthesized". Unrecognised kinds pass through
 // untouched.
+//
+// Nodes are the one recognised kind that fabricates no children: they are only
+// normalised (a Ready condition stamped on, see markNodeHealthy) so a declared Node
+// does not render as NotReady/Unknown.
 func synthesizeWorkloads(objs []*unstructured.Unstructured) []*unstructured.Unstructured {
 	out := objs
 	for _, o := range objs {
 		switch o.GetKind() {
+		case "Node":
+			markNodeHealthy(o)
 		case "Deployment":
 			out = append(out, synthDeployment(o)...)
 		case "StatefulSet":

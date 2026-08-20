@@ -114,6 +114,90 @@ func TestConfigMapDataBinaryData(t *testing.T) {
 	}
 }
 
+// ConfigMapTextData is the .data-only counterpart used for env key-existence
+// checks: the kubelet sources env from .data alone, so a binaryData key must
+// read as absent even though ConfigMapData deliberately merges it in.
+func TestConfigMapTextData(t *testing.T) {
+	obj := &unstructured.Unstructured{Object: map[string]any{
+		"data":       map[string]any{"plain": "literal"},
+		"binaryData": map[string]any{"blob": "Q0VSVA=="}, // base64 "CERT"
+	}}
+	data, readable := ConfigMapTextData(obj)
+	if !readable {
+		t.Fatal("a well-formed ConfigMap must read as readable")
+	}
+	if data["plain"] != "literal" {
+		t.Errorf("expected literal data value, got %q", data["plain"])
+	}
+	if _, ok := data["blob"]; ok {
+		t.Error("binaryData keys must not appear in ConfigMapTextData")
+	}
+	if _, ok := ConfigMapData(obj)["blob"]; !ok {
+		t.Error("ConfigMapData must still merge binaryData — the two differ on purpose")
+	}
+}
+
+func TestConfigMapTextDataEmpty(t *testing.T) {
+	obj := &unstructured.Unstructured{Object: map[string]any{
+		"binaryData": map[string]any{"blob": "Q0VSVA=="},
+	}}
+	data, readable := ConfigMapTextData(obj)
+	if data != nil {
+		t.Errorf("expected nil for a ConfigMap with no .data, got %v", data)
+	}
+	// Empty is a real answer, not an unreadable one: a ConfigMap with no .data
+	// genuinely has no env-sourceable keys, so a key reference into it IS broken.
+	if !readable {
+		t.Error("an absent .data must read as readable — only a malformed one is unverifiable")
+	}
+}
+
+// The false-positive direction the readability bit exists for: a .data whose
+// values are not strings decodes to an EMPTY map, indistinguishable from a
+// ConfigMap with no keys. Reported as readable, every key referenced into it
+// would be fabricated as missing — which is exactly what the coverage tri-state
+// avoids one level up, at the bucket.
+func TestConfigMapTextDataMalformed(t *testing.T) {
+	for name, bad := range map[string]any{
+		"non-string value": map[string]any{"n": int64(7)},
+		"not a map":        "scalar",
+	} {
+		t.Run(name, func(t *testing.T) {
+			obj := &unstructured.Unstructured{Object: map[string]any{"data": bad}}
+			data, readable := ConfigMapTextData(obj)
+			if readable {
+				t.Errorf("a malformed .data (%v) must be unverifiable, not empty", bad)
+			}
+			if data != nil {
+				t.Errorf("expected nil data, got %v", data)
+			}
+		})
+	}
+}
+
+// The same for Secrets, through the readability-aware counterpart. SecretData
+// itself keeps its single-value signature: the describe/reveal paths want half a
+// malformed object rendered, not silence.
+func TestSecretTextData(t *testing.T) {
+	good := &unstructured.Unstructured{Object: map[string]any{
+		"data": map[string]any{"token": "c2VjcmV0"}, // base64 "secret"
+	}}
+	data, readable := SecretTextData(good)
+	if !readable {
+		t.Fatal("a well-formed Secret must read as readable")
+	}
+	if data["token"] != "secret" {
+		t.Errorf("SecretTextData decoded %q, want %q", data["token"], "secret")
+	}
+
+	bad := &unstructured.Unstructured{Object: map[string]any{
+		"data": map[string]any{"token": int64(7)},
+	}}
+	if _, readable := SecretTextData(bad); readable {
+		t.Error("a malformed .data must be unverifiable, not empty")
+	}
+}
+
 func TestResolveEnvFieldRef(t *testing.T) {
 	pod := &corev1.Pod{}
 	pod.Name = "test-pod"

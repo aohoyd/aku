@@ -9,6 +9,7 @@ import (
 	"github.com/aohoyd/aku/internal/k8s"
 	"github.com/aohoyd/aku/internal/plugin"
 	"github.com/aohoyd/aku/internal/plugin/plugintest"
+	"github.com/aohoyd/aku/internal/plugins/nodes"
 	"github.com/aohoyd/aku/internal/plugins/workload"
 	"github.com/aohoyd/aku/internal/render"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -651,6 +652,66 @@ func TestSynthesizeWorkloadsCronJob(t *testing.T) {
 	pods := childrenOf(out, string(job.GetUID()))
 	if len(pods) != 1 {
 		t.Fatalf("expected exactly 1 Pod owned by the fabricated Job, got %d", len(pods))
+	}
+}
+
+// A declared Node carries no status.conditions, and the nodes plugin reads "no
+// Ready condition" as Unknown → Error, which would tint every manifest-mode node
+// red and put it in the issues queue with reason "Unknown". Normalising the Node
+// here is what keeps that live-cluster classification correct AND manifest mode
+// honest, so assert the end state through the plugin rather than the field.
+func TestSynthesizeWorkloadsMarksDeclaredNodeReady(t *testing.T) {
+	node := newObj("v1", "Node", "", "node-1")
+
+	// nodes.New returns a plugin.ResourcePlugin; the health pair is reached through
+	// the optional interfaces, exactly as the issues scan reaches it.
+	np, ok := nodes.New().(interface {
+		plugin.ResourcePlugin
+		plugin.HealthReporter
+		plugin.HealthReasoner
+	})
+	if !ok {
+		t.Fatal("premise broken: the nodes plugin does not implement the health pair")
+	}
+	if got := np.RowHealth(node); got != plugin.Error {
+		t.Fatalf("premise broken: a status-less Node is %v to the nodes plugin, want Error", got)
+	}
+
+	out := synthesizeWorkloads([]*unstructured.Unstructured{node})
+	if len(out) != 1 || out[0] != node {
+		t.Fatalf("a Node must fabricate no children, got %d objects", len(out))
+	}
+	if got := np.RowHealth(node); got != plugin.Healthy {
+		t.Errorf("normalised Node RowHealth = %v, want Healthy", got)
+	}
+	if got := np.HealthReason(node); got != "" {
+		t.Errorf("normalised Node HealthReason = %q, want \"\"", got)
+	}
+	if got := np.Row(node)[1]; got != "Ready" {
+		t.Errorf("normalised Node STATUS cell = %q, want %q", got, "Ready")
+	}
+}
+
+// A Node that declares its own conditions is left alone — including a NotReady
+// one, which is a legitimate thing to preview.
+func TestSynthesizeWorkloadsPreservesDeclaredNodeConditions(t *testing.T) {
+	node := newObj("v1", "Node", "", "node-1")
+	_ = unstructured.SetNestedSlice(node.Object, []any{
+		map[string]any{"type": "Ready", "status": "False"},
+	}, "status", "conditions")
+
+	synthesizeWorkloads([]*unstructured.Unstructured{node})
+
+	conditions, _, _ := unstructured.NestedSlice(node.Object, "status", "conditions")
+	if len(conditions) != 1 {
+		t.Fatalf("declared conditions were rewritten: %v", conditions)
+	}
+	reporter, ok := nodes.New().(plugin.HealthReporter)
+	if !ok {
+		t.Fatal("premise broken: the nodes plugin does not implement HealthReporter")
+	}
+	if got := reporter.RowHealth(node); got != plugin.Error {
+		t.Errorf("declared NotReady Node RowHealth = %v, want Error", got)
 	}
 }
 

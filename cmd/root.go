@@ -40,6 +40,7 @@ import (
 	"github.com/aohoyd/aku/internal/plugins/httproutes"
 	"github.com/aohoyd/aku/internal/plugins/ingressclasses"
 	"github.com/aohoyd/aku/internal/plugins/ingresses"
+	"github.com/aohoyd/aku/internal/plugins/issues"
 	"github.com/aohoyd/aku/internal/plugins/jobs"
 	"github.com/aohoyd/aku/internal/plugins/leases"
 	"github.com/aohoyd/aku/internal/plugins/limitranges"
@@ -527,6 +528,9 @@ func run(cmd *cobra.Command, args []string) error {
 
 	// Contexts (synthetic view over the kubeconfig contexts the Manager knows).
 	plugin.Register(contexts.New(mgr))
+
+	// Issues (synthetic view aggregating every kind's existing RowHealth signal).
+	plugin.Register(issues.New())
 
 	// Helm -- always create the resolver so runtime SetChartRef mutations are visible.
 	if cfg.Charts == nil {

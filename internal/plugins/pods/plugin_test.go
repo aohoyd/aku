@@ -1263,3 +1263,79 @@ func TestUsernameFromAuth(t *testing.T) {
 		}
 	}
 }
+
+// withImagePullSecret adds one spec.imagePullSecrets entry to a pod fixture.
+func withImagePullSecret(obj *unstructured.Unstructured, name string) *unstructured.Unstructured {
+	_ = unstructured.SetNestedSlice(obj.Object,
+		[]any{map[string]any{"name": name}}, "spec", "imagePullSecrets")
+	return obj
+}
+
+// coveredSecretsCluster is a cluster whose Secrets bucket is observable and
+// empty — the only state in which a missing Secret may be reported at all.
+func coveredSecretsCluster() plugin.Cluster {
+	store := k8s.NewStore(nil, "test", nil)
+	store.MarkSyncedForTest(secretsGVR, "default")
+	return plugintest.NewFakeCluster(store)
+}
+
+func TestDetectReportsMissingRefs(t *testing.T) {
+	p := New().(*Plugin)
+	pod := withImagePullSecret(healthPod("Running", containerStatus(true, runningState())), "regcred")
+
+	got := p.Detect(coveredSecretsCluster(), pod)
+
+	if len(got) != 1 {
+		t.Fatalf("want 1 finding, got %d: %+v", len(got), got)
+	}
+	if got[0].Category != plugin.CategoryMissingConfigRef {
+		t.Errorf("category = %q, want %q", got[0].Category, plugin.CategoryMissingConfigRef)
+	}
+	if !strings.Contains(got[0].Message, "regcred") {
+		t.Errorf("message must name the missing object, got %q", got[0].Message)
+	}
+}
+
+func TestDetectSilentWithoutDanglingRefs(t *testing.T) {
+	p := New().(*Plugin)
+	pod := healthPod("Running", containerStatus(true, runningState()))
+
+	if got := p.Detect(coveredSecretsCluster(), pod); len(got) != 0 {
+		t.Fatalf("want no findings, got %+v", got)
+	}
+}
+
+// The precedence rule, at the level it actually matters: a Detector APPENDS to
+// RowHealth. A crashlooping pod that also names a missing Secret contributes
+// BOTH findings — the health one from the RowHealth/HealthReason/HealthCategory
+// triple and the reference one from Detect — and Detect must not re-emit the
+// health category, or the queue shows the crashloop twice.
+func TestDetectAppendsToHealthWithoutReemittingIt(t *testing.T) {
+	p := New().(*Plugin)
+	pod := withImagePullSecret(
+		healthPod("Running", containerStatus(false, waitingState("CrashLoopBackOff"))), "regcred")
+
+	if health := p.RowHealth(pod); health != plugin.Error {
+		t.Fatalf("RowHealth = %v, want Error", health)
+	}
+	if category := p.HealthCategory(pod); category != plugin.CategoryCrashLoop {
+		t.Fatalf("HealthCategory = %q, want %q", category, plugin.CategoryCrashLoop)
+	}
+
+	got := p.Detect(coveredSecretsCluster(), pod)
+	if len(got) != 1 {
+		t.Fatalf("want exactly 1 detector finding, got %d: %+v", len(got), got)
+	}
+	if got[0].Category != plugin.CategoryMissingConfigRef {
+		t.Errorf("detector category = %q, want only %q", got[0].Category, plugin.CategoryMissingConfigRef)
+	}
+}
+
+func TestDetectNilCluster(t *testing.T) {
+	p := New().(*Plugin)
+	pod := withImagePullSecret(healthPod("Running", containerStatus(true, runningState())), "regcred")
+
+	if got := p.Detect(nil, pod); got != nil {
+		t.Fatalf("nil cluster: got %+v, want nil", got)
+	}
+}

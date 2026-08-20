@@ -15,6 +15,16 @@ import (
 )
 
 var (
+	_ plugin.ResourcePlugin    = (*Plugin)(nil)
+	_ plugin.Uncoverable       = (*Plugin)(nil)
+	_ plugin.DrillDowner       = (*Plugin)(nil)
+	_ plugin.DrillUp           = (*Plugin)(nil)
+	_ plugin.HealthReporter    = (*Plugin)(nil)
+	_ plugin.HealthReasoner    = (*Plugin)(nil)
+	_ plugin.HealthCategorizer = (*Plugin)(nil)
+)
+
+var (
 	gvr           = schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "statefulsets"}
 	configMapsGVR = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}
 	secretsGVR    = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
@@ -65,6 +75,36 @@ func (p *Plugin) RowHealth(obj *unstructured.Unstructured) plugin.Health {
 	ready := int32(workload.GetInt64(obj, "status", "readyReplicas"))
 	desired := int32(workload.GetInt64(obj, "spec", "replicas"))
 	return plugin.WorkloadHealth(ready, desired)
+}
+
+// HealthReason implements plugin.HealthReasoner. Since RowHealth's only verdict
+// is a replica shortfall, the counts are the whole reason — there is never an
+// Error to describe here.
+//
+// It gates on RowHealth and then re-reads the very same fields RowHealth read, so
+// the two cannot disagree about whether a StatefulSet is broken.
+func (p *Plugin) HealthReason(obj *unstructured.Unstructured) string {
+	if p.RowHealth(obj) == plugin.Healthy {
+		return ""
+	}
+	return fmt.Sprintf("%d/%d ready",
+		workload.GetInt64(obj, "status", "readyReplicas"),
+		workload.GetInt64(obj, "spec", "replicas"))
+}
+
+// HealthCategory implements plugin.HealthCategorizer. RowHealth's only verdict
+// is a replica shortfall, so the only family a StatefulSet can belong to is the
+// degraded-workload one; the pod that is actually failing carries the specific
+// cause on its own row, and the issues dedupe pass uses that to suppress this
+// parent row in favour of the child's.
+//
+// It gates on RowHealth for the same reason HealthReason does, so the three can
+// never disagree about whether a StatefulSet is broken.
+func (p *Plugin) HealthCategory(obj *unstructured.Unstructured) plugin.Category {
+	if p.RowHealth(obj) == plugin.Healthy {
+		return ""
+	}
+	return plugin.CategoryWorkloadDegraded
 }
 
 func (p *Plugin) Describe(ctx context.Context, obj *unstructured.Unstructured) (render.Content, error) {

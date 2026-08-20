@@ -22,8 +22,10 @@ import (
 	"github.com/aohoyd/aku/internal/plugin"
 	"github.com/aohoyd/aku/internal/plugins/containers"
 	"github.com/aohoyd/aku/internal/plugins/helmreleases"
+	"github.com/aohoyd/aku/internal/plugins/issues"
 	akupods "github.com/aohoyd/aku/internal/plugins/pods"
 	"github.com/aohoyd/aku/internal/plugins/portforwards"
+	"github.com/aohoyd/aku/internal/plugins/services"
 	"github.com/aohoyd/aku/internal/portforward"
 	"github.com/aohoyd/aku/internal/render"
 	"github.com/aohoyd/aku/internal/ui"
@@ -9842,5 +9844,308 @@ func TestRefreshDrillDownSplitsNodeWardNamespaceGuard(t *testing.T) {
 	}
 	if got := focused.Selected(); got == nil || got.GetName() != "node-a" {
 		t.Fatalf("expected filled node 'node-a', got %v", got)
+	}
+}
+
+// unsubscribeGuardApp builds an App on a single cluster "A" whose store is backed
+// by a dynamicfake client and already has a live informer for pods@default. The
+// non-nil dynamic client is the point: on a nil-client store Store.Subscribe
+// returns at its nil-client guard BEFORE registering the informer, so
+// IsSubscribed would read false whether or not teardown happened and every
+// assertion below would be vacuous. It leaves the layout empty so each case adds
+// exactly the panes it needs.
+func unsubscribeGuardApp(t *testing.T) (App, *k8s.Store) {
+	t.Helper()
+	plugin.Reset()
+	t.Cleanup(plugin.Reset)
+
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{populateTestPodsGVR: "PodList"},
+	)
+	store := k8s.NewStore(dyn, "A", nil)
+	// Real informer goroutines run against the fake; stop them with the test.
+	t.Cleanup(store.UnsubscribeAll)
+
+	client := &k8s.Client{Dynamic: dyn, Typed: fake.NewSimpleClientset(), Namespace: "default", Context: "A"}
+	mgr := cluster.NewManager(nil, "", 0)
+	mgr.Register(cluster.New("A", "", client, store, k8s.NewDiscovery(), nil))
+
+	a := New(mgr, config.DefaultKeymap(), config.DefaultConfig(), nil, nil, nil,
+		nil, nil, layout.OrientationVertical, "A")
+	if a.layout.SplitCount() != 0 {
+		t.Fatalf("fixture bug: expected no initial splits, got %d", a.layout.SplitCount())
+	}
+
+	store.Subscribe(populateTestPodsGVR, "default")
+	if !store.IsSubscribed(populateTestPodsGVR, "default") {
+		t.Fatalf("fixture bug: pods@default did not register an informer; subscriptions: %v", store.SubscriptionKeys())
+	}
+	return a, store
+}
+
+// unsubscribeGuardRetargetedPane is the pane that has ALREADY been moved off the
+// pods GVR, which is the state unsubscribeIfUnused is called in: handleGotoPlugin
+// (and handleNamespaceSwitch) retarget the focused pane FIRST, then pass the OLD
+// gvr/ns for teardown. Without this, a pods pane in the layout would claim the
+// GVR through the ordinary reachability loop and both cases below would pass for
+// the wrong reason.
+func unsubscribeGuardRetargetedPane() *mockPlugin {
+	return &mockPlugin{name: "deployments", gvr: schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}}
+}
+
+// TestUnsubscribeIfUnusedSkipsTeardownWhileClusterPopulatingPaneOpen pins the
+// coarse ClusterPopulating guard. The repro: pane A is the issues queue, pane B
+// was a pods pane and just did `g d`, so nothing in the layout claims pods@default
+// any more — but the queue's rows come from GVRs that are not its own, and
+// Store.Unsubscribe deletes the cache bucket, so tearing pods@default down would
+// silently drop every Pod finding from the queue while it kept rendering.
+func TestUnsubscribeIfUnusedSkipsTeardownWhileClusterPopulatingPaneOpen(t *testing.T) {
+	a, store := unsubscribeGuardApp(t)
+
+	issuesMock := &clusterPopulatingMock{mockPlugin: mockPlugin{name: "issues", gvr: ktuiIssuesGVR}}
+	a.layout.AddSplit(issuesMock, "default", "A")
+	a.layout.AddSplit(unsubscribeGuardRetargetedPane(), "default", "A")
+
+	a.unsubscribeIfUnused(populateTestPodsGVR, "default")
+
+	if !store.IsSubscribed(populateTestPodsGVR, "default") {
+		t.Fatalf("pods@default was torn down while a ClusterPopulating pane was open; the queue silently loses an entire kind. subscriptions: %v", store.SubscriptionKeys())
+	}
+}
+
+// TestUnsubscribeIfUnusedTearsDownWithoutClusterPopulatingPane is the regression
+// half: with no ClusterPopulating pane open (the ~50 ordinary plugins), teardown
+// must behave exactly as it did before the guard.
+func TestUnsubscribeIfUnusedTearsDownWithoutClusterPopulatingPane(t *testing.T) {
+	a, store := unsubscribeGuardApp(t)
+
+	a.layout.AddSplit(unsubscribeGuardRetargetedPane(), "default", "A")
+
+	a.unsubscribeIfUnused(populateTestPodsGVR, "default")
+
+	if store.IsSubscribed(populateTestPodsGVR, "default") {
+		t.Fatalf("pods@default survived teardown with no ClusterPopulating pane open; the guard is over-broad. subscriptions: %v", store.SubscriptionKeys())
+	}
+}
+
+// TestCloseSplitKeepsScannedGVRWhileClusterPopulatingPaneOpen covers the OTHER
+// teardown path — closeFocusedSplit (ctrl+w / q) → unsubscribeOnStoreIfUnused,
+// which runs on the CLOSING pane's own live store while other panes are still on
+// that context. Repro: an issues queue plus a pods split on the same cluster; close
+// the pods split. The reachability scan sees only the queue, whose own GVR is
+// _ktui/v1/issues, so without the guard at the shared choke point (unsubscribeGuarded)
+// it frees pods@default and deletes the cache bucket the queue is reading.
+func TestCloseSplitKeepsScannedGVRWhileClusterPopulatingPaneOpen(t *testing.T) {
+	a, store := unsubscribeGuardApp(t)
+
+	issuesMock := &clusterPopulatingMock{mockPlugin: mockPlugin{name: "issues", gvr: ktuiIssuesGVR}}
+	a.layout.AddSplit(issuesMock, "default", "A")
+	a.layout.AddSplit(&mockPlugin{name: "pods", gvr: populateTestPodsGVR}, "default", "A")
+
+	if got := a.layout.SplitCount(); got != 2 {
+		t.Fatalf("fixture bug: expected 2 splits, got %d", got)
+	}
+	if f := a.layout.FocusedSplit(); f == nil || f.Plugin().GVR() != populateTestPodsGVR {
+		t.Fatalf("fixture bug: expected the pods pane focused, got %v", f)
+	}
+
+	a, _ = a.closeFocusedSplit()
+
+	if a.layout.SplitCount() != 1 {
+		t.Fatalf("expected the pods pane to be closed, got %d splits", a.layout.SplitCount())
+	}
+	if !store.IsSubscribed(populateTestPodsGVR, "default") {
+		t.Fatalf("closing a pane tore pods@default down while a ClusterPopulating pane was open; the queue silently loses an entire kind. subscriptions: %v", store.SubscriptionKeys())
+	}
+}
+
+// TestCloseSplitTearsDownWithoutClusterPopulatingPane is the regression half of
+// the close path: with no ClusterPopulating pane open, closing a pane must still
+// free the GVR no remaining pane claims.
+func TestCloseSplitTearsDownWithoutClusterPopulatingPane(t *testing.T) {
+	a, store := unsubscribeGuardApp(t)
+
+	a.layout.AddSplit(unsubscribeGuardRetargetedPane(), "default", "A")
+	a.layout.AddSplit(&mockPlugin{name: "pods", gvr: populateTestPodsGVR}, "default", "A")
+
+	a, _ = a.closeFocusedSplit()
+
+	if a.layout.SplitCount() != 1 {
+		t.Fatalf("expected the pods pane to be closed, got %d splits", a.layout.SplitCount())
+	}
+	if store.IsSubscribed(populateTestPodsGVR, "default") {
+		t.Fatalf("pods@default survived a pane close with no ClusterPopulating pane open; the guard is over-broad. subscriptions: %v", store.SubscriptionKeys())
+	}
+}
+
+// TestUnsubscribeGuardCoversTheRealQueuesEnlargedWatchSet is the guard test with
+// the REAL issues plugin rather than a clusterPopulatingMock, and it exists because
+// the scan table grew: the queue now also watches services and — through
+// subscribeOnly entries that exist purely so the missing-reference detector can
+// verify what it reads — configmaps, secrets, serviceaccounts and (in a
+// namespaced pane, where its row-producing entry is skipped)
+// persistentvolumeclaims. The first three implement NEITHER health interface, so
+// nothing else in the app would ever subscribe them, and Store.Unsubscribe
+// deletes the cache bucket outright.
+//
+// That is worse than merely losing rows. workload.RefExists gates on
+// Store.HasSynced precisely so an unreadable bucket stays SILENT, so tearing down
+// secrets@default does not blank the queue loudly — it silently stops reporting
+// every dangling Secret reference in the namespace while the pane keeps rendering
+// a confident "nothing is broken". The coarse guard (tear nothing down at all while
+// any ClusterPopulating pane is open) is what prevents it, and it is coarse enough
+// that the enlarged set needs no per-GVR bookkeeping — this test pins that the
+// coarseness actually reaches the new kinds.
+func TestUnsubscribeGuardCoversTheRealQueuesEnlargedWatchSet(t *testing.T) {
+	plugin.Reset()
+	t.Cleanup(plugin.Reset)
+
+	// Only the kinds this test asserts on need list kinds on the fake; the scan
+	// subscribes the rest just the same.
+	listKinds := map[schema.GroupVersionResource]string{
+		populateTestPodsGVR:     "PodList",
+		queueServicesGVR:        "ServiceList",
+		queueConfigMapsGVR:      "ConfigMapList",
+		queueSecretsGVR:         "SecretList",
+		queueServiceAccountsGVR: "ServiceAccountList",
+		queuePVCsGVR:            "PersistentVolumeClaimList",
+	}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds)
+	store := k8s.NewStore(dyn, "A", nil)
+	t.Cleanup(store.UnsubscribeAll)
+
+	issuesPlugin := issues.New()
+	plugin.Register(akupods.New())
+	plugin.Register(services.New())
+	plugin.Register(issuesPlugin)
+
+	client := &k8s.Client{Dynamic: dyn, Typed: fake.NewSimpleClientset(), Namespace: "default", Context: "A"}
+	mgr := cluster.NewManager(nil, "", 0)
+	mgr.Register(cluster.New("A", "", client, store, k8s.NewDiscovery(), nil))
+
+	a := New(mgr, config.DefaultKeymap(), config.DefaultConfig(), nil, nil, nil,
+		[]ResourceSpec{{Plugin: issuesPlugin, Namespace: "default"}}, nil, layout.OrientationVertical, "A")
+
+	// The scan at construction time is what starts the informers; assert the new
+	// kinds really are among them before asserting they survive.
+	newlyWatched := map[string]schema.GroupVersionResource{
+		"services":        queueServicesGVR,
+		"configmaps":      queueConfigMapsGVR,
+		"secrets":         queueSecretsGVR,
+		"serviceaccounts": queueServiceAccountsGVR,
+		// PVCs produce no rows in a namespaced pane (their scanned entry is
+		// allNamespacesOnly) yet are watched here all the same, through a second
+		// subscribe-only entry: they are a reference target, and an unwatched
+		// bucket makes every claimName unverifiable.
+		"persistentvolumeclaims": queuePVCsGVR,
+	}
+	for name, gvr := range newlyWatched {
+		if !store.IsSubscribed(gvr, "default") {
+			t.Fatalf("the queue's scan did not subscribe %s@default; the detectors cannot verify what they read. subscriptions: %v",
+				name, store.SubscriptionKeys())
+		}
+	}
+
+	// A second pane retargeted off pods, the state unsubscribeIfUnused runs in.
+	a.layout.AddSplit(unsubscribeGuardRetargetedPane(), "default", "A")
+
+	// Every teardown entry point, on each of the new kinds plus pods.
+	for name, gvr := range newlyWatched {
+		a.unsubscribeIfUnused(gvr, "default")
+		if !store.IsSubscribed(gvr, "default") {
+			t.Fatalf("%s@default was torn down while the queue was open; its findings vanish SILENTLY (RefExists goes quiet on an unsynced bucket). subscriptions: %v",
+				name, store.SubscriptionKeys())
+		}
+		a.unsubscribeOnStoreIfUnused(store, "A", gvr, "default")
+		if !store.IsSubscribed(gvr, "default") {
+			t.Fatalf("%s@default was torn down by the store-explicit path while the queue was open. subscriptions: %v",
+				name, store.SubscriptionKeys())
+		}
+	}
+
+	// And the close path: closing the OTHER pane must not free anything either.
+	a, _ = a.closeFocusedSplit()
+	if a.layout.SplitCount() != 1 {
+		t.Fatalf("expected the retargeted pane to close, got %d splits", a.layout.SplitCount())
+	}
+	for name, gvr := range newlyWatched {
+		if !store.IsSubscribed(gvr, "default") {
+			t.Fatalf("closing a pane tore %s@default down while the queue was open. subscriptions: %v",
+				name, store.SubscriptionKeys())
+		}
+	}
+}
+
+var (
+	queueServicesGVR        = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "services"}
+	queueConfigMapsGVR      = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}
+	queueSecretsGVR         = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
+	queueServiceAccountsGVR = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "serviceaccounts"}
+	queuePVCsGVR            = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "persistentvolumeclaims"}
+)
+
+// TestClearOverlayKeepsQueueRowsWhenScanUnavailable pins the nil-vs-empty contract
+// at the Escape pop-nav site, which is the one row-writing site that runs OUTSIDE
+// the `store != nil` guard — i.e. it fires for a pane whose cluster is absent or
+// storeless (mid group-switch, mid re-dial). A ClusterPopulating plugin answers nil
+// there ("could not scan"), and pushing that nil would blank a populated triage
+// queue into "nothing is broken" exactly when the connection is degraded.
+func TestClearOverlayKeepsQueueRowsWhenScanUnavailable(t *testing.T) {
+	// No clusters registered, so clusterFor() resolves to a nil store; the mock's
+	// nil objs are the degraded "could not scan" answer.
+	a := newTestApp()
+	queue := &clusterPopulatingMock{mockPlugin: mockPlugin{name: "issues", gvr: ktuiIssuesGVR}}
+	a.layout.AddSplit(queue, "default", "")
+
+	focused := a.layout.FocusedSplit()
+	focused.SetObjects([]*unstructured.Unstructured{issueRowFor("Pod", "v1", "default", "api-1")})
+
+	// Drill one level so Escape pops back to the queue root (Depth 1 > NavFloor 0).
+	child := &mockPlugin{name: "pods", gvr: populateTestPodsGVR}
+	focused.PushNav(child, []*unstructured.Unstructured{
+		{Object: map[string]any{"metadata": map[string]any{"name": "api-1", "namespace": "default"}}},
+	}, "Pod.default.api-1", "", "v1", "Pod", ui.NavChild)
+
+	result, _ := a.executeCommand("clear-overlay")
+	a = result.(App)
+
+	popped := a.layout.FocusedSplit()
+	if popped.Depth() != 0 {
+		t.Fatalf("expected clear-overlay to pop back to the queue root, got Depth %d", popped.Depth())
+	}
+	if popped.Len() != 1 {
+		t.Fatalf("a degraded scan blanked the queue on Escape: expected the 1 restored row, got %d", popped.Len())
+	}
+}
+
+// TestClearOverlayClearsQueueRowsOnEmptyScan is the other half of the same
+// contract: a scan that succeeded and found nothing (non-nil empty) MUST clear the
+// pane, or a fixed issue would linger on screen forever.
+func TestClearOverlayClearsQueueRowsOnEmptyScan(t *testing.T) {
+	a := newTestApp()
+	queue := &clusterPopulatingMock{
+		mockPlugin: mockPlugin{name: "issues", gvr: ktuiIssuesGVR},
+		objs:       []*unstructured.Unstructured{}, // scanned, nothing broken
+	}
+	a.layout.AddSplit(queue, "default", "")
+
+	focused := a.layout.FocusedSplit()
+	focused.SetObjects([]*unstructured.Unstructured{issueRowFor("Pod", "v1", "default", "api-1")})
+
+	child := &mockPlugin{name: "pods", gvr: populateTestPodsGVR}
+	focused.PushNav(child, []*unstructured.Unstructured{
+		{Object: map[string]any{"metadata": map[string]any{"name": "api-1", "namespace": "default"}}},
+	}, "Pod.default.api-1", "", "v1", "Pod", ui.NavChild)
+
+	result, _ := a.executeCommand("clear-overlay")
+	a = result.(App)
+
+	popped := a.layout.FocusedSplit()
+	if popped.Depth() != 0 {
+		t.Fatalf("expected clear-overlay to pop back to the queue root, got Depth %d", popped.Depth())
+	}
+	if popped.Len() != 0 {
+		t.Fatalf("an empty (non-nil) scan must clear the queue, got %d rows", popped.Len())
 	}
 }

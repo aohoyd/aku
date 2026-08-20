@@ -12,6 +12,8 @@ import (
 
 	"github.com/aohoyd/aku/internal/msgs"
 	"github.com/aohoyd/aku/internal/plugin"
+	"github.com/aohoyd/aku/internal/plugins/ingresses"
+	"github.com/aohoyd/aku/internal/plugins/issues"
 	"github.com/aohoyd/aku/internal/render"
 	"github.com/spf13/cobra"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -516,5 +518,41 @@ func TestWarnThemeInit_NilWarning(t *testing.T) {
 	warnThemeInit(&buf, nil)
 	if got := buf.String(); got != "" {
 		t.Errorf("warnThemeInit() with nil warning wrote %q, want empty", got)
+	}
+}
+
+// The issues plugin is registered by run() alongside the other synthetic views.
+// This pins the registry identity that registration buys — "issues" and the "is"
+// short name are what "g I" / "o I" resolve through, since goto-issues and
+// split-issues are handled by the generic goto-/split- prefix dispatchers, which
+// look the resource up with plugin.ByName. The ingresses plugin is registered
+// alongside because "i"/"is"/"ing" are the near neighbours a collision would
+// surface in.
+func TestIssuesPluginResolvesByNameAndShortName(t *testing.T) {
+	plugin.Reset()
+	plugin.Register(ingresses.New())
+	issuesPlugin := issues.New()
+	plugin.Register(issuesPlugin)
+
+	for _, name := range []string{"issues", "is"} {
+		p, ok := plugin.ByName(name)
+		if !ok {
+			t.Fatalf("plugin.ByName(%q) did not resolve", name)
+		}
+		if p != plugin.ResourcePlugin(issuesPlugin) {
+			t.Errorf("plugin.ByName(%q) resolved to %q, want the issues plugin", name, p.Name())
+		}
+	}
+
+	// "i" is ingresses and must stay that way: the issues binding is capital I
+	// precisely because lowercase i was already taken.
+	for name, want := range map[string]string{"ingresses": "ingresses", "ing": "ingresses"} {
+		p, ok := plugin.ByName(name)
+		if !ok {
+			t.Fatalf("plugin.ByName(%q) did not resolve", name)
+		}
+		if p.Name() != want {
+			t.Errorf("plugin.ByName(%q) resolved to %q, want %q", name, p.Name(), want)
+		}
 	}
 }

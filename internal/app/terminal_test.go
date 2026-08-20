@@ -596,9 +596,13 @@ func TestOverlayBypassesTerminalInterception(t *testing.T) {
 }
 
 // TestTerminalKeyRoutingPrefixFocusesSibling asserts that the prefix key
-// followed by 'l' issues a focus-right (PaneCmdFocusRight → FocusNext) rather
-// than sending bytes to the shell. The terminal pane is inserted after an
+// followed by 'j' issues a focus-down rather than sending bytes to the shell.
+// The default orientation is vertical (splits stacked, details on the right),
+// where focus-down is FocusNext — and the terminal pane is inserted after an
 // initial resource split, so FocusNext wraps focus back to the resource pane.
+// 'j' rather than 'l' because prefix-nav now runs the same orientation-aware
+// focus-* commands as the captured shift+arrows: in a vertical layout 'l' is
+// focus-right, i.e. "focus the detail panel", not "next split".
 func TestTerminalKeyRoutingPrefixFocusesSibling(t *testing.T) {
 	a := newTestApp()
 	model, _ := a.update(tea.WindowSizeMsg{Width: 100, Height: 40})
@@ -619,18 +623,18 @@ func TestTerminalKeyRoutingPrefixFocusesSibling(t *testing.T) {
 	model, _ = a.update(prefix)
 	a = drainModel(t, model)
 
-	// 'l' is interpreted as focus-right → FocusNext moves off the terminal pane.
-	lkey := tea.KeyPressMsg{Code: 'l', Text: "l"}
-	model, _ = a.update(lkey)
+	// 'j' is interpreted as focus-down → FocusNext moves off the terminal pane.
+	jkey := tea.KeyPressMsg{Code: 'j', Text: "j"}
+	model, _ = a.update(jkey)
 	a = drainModel(t, model)
 
 	if _, ok := a.layout.FocusedPane().(*ui.TerminalPane); ok {
-		t.Fatal("focus should have moved off the terminal pane after prefix+l")
+		t.Fatal("focus should have moved off the terminal pane after prefix+j")
 	}
 
 	// No shell bytes should have been produced by the prefix sequence.
 	if got := fe.recordedStdin(); len(got) != 0 {
-		t.Fatalf("prefix+l leaked bytes to shell: %q", got)
+		t.Fatalf("prefix+j leaked bytes to shell: %q", got)
 	}
 }
 
@@ -730,6 +734,219 @@ func TestLiveTerminalCapturedShiftArrowMovesFocus(t *testing.T) {
 	// shift+up must not have leaked to the shell.
 	if got := fe.recordedStdin(); len(got) != 0 {
 		t.Fatalf("captured shift+up leaked bytes to shell: %q", got)
+	}
+}
+
+// TestBlurredTerminalIgnoresKeysAndPaste is the regression guard for a live
+// terminal pane swallowing input it no longer owns. The App dispatches keys on
+// the focused SPLIT (layout.FocusedPane, i.e. focusIdx) and never consults
+// focusTarget, so when the detail panel takes input focus the terminal is still
+// the focused split — reconcileFocus blurs it (border dims, cursor gone) yet the
+// old code kept encoding every keystroke to the container's stdin.
+//
+// The leak is proved without a sleep: the swallowed 'a' and paste would show up
+// as a prefix on the shell's stdin, so waiting for stdin to equal exactly "b"
+// fails deterministically if either leaked.
+func TestBlurredTerminalIgnoresKeysAndPaste(t *testing.T) {
+	a := newTestApp()
+	model, _ := a.update(tea.WindowSizeMsg{Width: 100, Height: 40})
+	a = drainModel(t, model)
+
+	fe := newFakeExecutor()
+	fe.readStdin = true
+	sess := openTestTerminal(t, &a, "exec:blur", fe)
+	defer sess.Close()
+	<-fe.streamStarted
+
+	tp, ok := a.layout.FocusedPane().(*ui.TerminalPane)
+	if !ok {
+		t.Fatal("precondition: live terminal pane should be focused")
+	}
+
+	// Hand input focus to the detail panel while the terminal stays the focused
+	// split — exactly the state a click on the detail pane produces.
+	a.layout.ShowRightPanel()
+	a = sendWindowSize(a, 100, 40)
+	a.layout.FocusDetails()
+	if !a.layout.FocusedDetails() {
+		t.Fatal("precondition: details should hold input focus")
+	}
+	if _, isTerm := a.layout.FocusedPane().(*ui.TerminalPane); !isTerm {
+		t.Fatal("precondition: the terminal should still be the focused split")
+	}
+
+	// routeTerminalKey must decline the key so the App's own handling runs.
+	if handled, _, _ := a.routeTerminalKey(tp, tea.KeyPressMsg{Code: 'a', Text: "a"}); handled {
+		t.Fatal("blurred terminal pane consumed a key")
+	}
+
+	model, _ = a.update(tea.KeyPressMsg{Code: 'a', Text: "a"})
+	a = drainModel(t, model)
+	model, _ = a.update(tea.PasteMsg{Content: "leak"})
+	a = drainModel(t, model)
+
+	// tab (toggle-panel-focus) proves the keys are reaching the trie, and hands
+	// input back to the terminal.
+	model, _ = a.update(tea.KeyPressMsg{Code: tea.KeyTab})
+	a = drainModel(t, model)
+	if !a.layout.FocusedResources() {
+		t.Fatal("tab should have returned input focus to the terminal split")
+	}
+
+	model, _ = a.update(tea.KeyPressMsg{Code: 'b', Text: "b"})
+	a = drainModel(t, model)
+
+	deadline := time.After(2 * time.Second)
+	for {
+		if bytes.Equal(fe.recordedStdin(), []byte("b")) {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("shell stdin = %q, want %q (anything more leaked while blurred)", fe.recordedStdin(), "b")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+// TestMouseClickOnDetailBlursTerminalInput drives the same leak through the real
+// user action that produces it: a left-click on the detail pane while a live
+// terminal split is focused. handleMouseClick calls FocusDetails regardless of
+// the focused pane's kind, so the terminal must stop accepting input.
+func TestMouseClickOnDetailBlursTerminalInput(t *testing.T) {
+	a := newTestApp()
+	// Mouse handlers gate on this; tests bypass the bubbletea MouseMode path.
+	a.config.Mouse.Enabled = true
+	a = sendWindowSize(a, 120, 40)
+
+	fe := newFakeExecutor()
+	fe.readStdin = true
+	sess := openTestTerminal(t, &a, "exec:click", fe)
+	defer sess.Close()
+	<-fe.streamStarted
+
+	a.layout.ShowRightPanel()
+	a = sendWindowSize(a, 120, 40)
+	if _, ok := a.layout.FocusedPane().(*ui.TerminalPane); !ok {
+		t.Fatal("precondition: live terminal pane should be focused")
+	}
+
+	x, y := findDetailCoord(t, a)
+	model, _ := a.update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	a = drainModel(t, model)
+
+	if !a.layout.FocusedDetails() {
+		t.Fatal("click on the detail pane should take input focus")
+	}
+
+	model, _ = a.update(tea.KeyPressMsg{Code: 'a', Text: "a"})
+	a = drainModel(t, model)
+
+	// Same no-sleep proof as above: hand focus back, type 'b', require exactly "b".
+	model, _ = a.update(tea.KeyPressMsg{Code: tea.KeyTab})
+	a = drainModel(t, model)
+	model, _ = a.update(tea.KeyPressMsg{Code: 'b', Text: "b"})
+	a = drainModel(t, model)
+
+	deadline := time.After(2 * time.Second)
+	for {
+		if bytes.Equal(fe.recordedStdin(), []byte("b")) {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("shell stdin = %q, want %q (the key typed after the click leaked)", fe.recordedStdin(), "b")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+// TestTerminalPrefixNavMatchesCapturedShiftArrow pins the lockstep between the
+// two focus-move paths over a live terminal: ctrl+a l and the captured
+// shift+right both run the app's focus-right command, so in the default vertical
+// orientation both hand input to the detail panel (the old prefix mapping went
+// straight to FocusNext and could never reach it).
+func TestTerminalPrefixNavMatchesCapturedShiftArrow(t *testing.T) {
+	openFocusedTerminal := func(t *testing.T, id string) (App, *fakeExecutor, func()) {
+		t.Helper()
+		a := newTestApp()
+		model, _ := a.update(tea.WindowSizeMsg{Width: 100, Height: 40})
+		a = drainModel(t, model)
+
+		fe := newFakeExecutor()
+		fe.readStdin = true
+		sess := openTestTerminal(t, &a, id, fe)
+		<-fe.streamStarted
+
+		a.layout.ShowRightPanel()
+		a = sendWindowSize(a, 100, 40)
+		if _, ok := a.layout.FocusedPane().(*ui.TerminalPane); !ok {
+			t.Fatal("precondition: live terminal pane should be focused")
+		}
+		return a, fe, func() { sess.Close() }
+	}
+
+	// Prefix path: ctrl+a then 'l'.
+	prefixApp, prefixFE, closePrefix := openFocusedTerminal(t, "exec:navprefix")
+	defer closePrefix()
+	model, _ := prefixApp.update(tea.KeyPressMsg{Code: 'a', Mod: tea.ModCtrl})
+	prefixApp = drainModel(t, model)
+	model, _ = prefixApp.update(tea.KeyPressMsg{Code: 'l', Text: "l"})
+	prefixApp = drainModel(t, model)
+
+	// Captured path: shift+right.
+	shiftApp, shiftFE, closeShift := openFocusedTerminal(t, "exec:navshift")
+	defer closeShift()
+	model, _ = shiftApp.update(tea.KeyPressMsg{Code: tea.KeyRight, Mod: tea.ModShift})
+	shiftApp = drainModel(t, model)
+
+	if !prefixApp.layout.FocusedDetails() {
+		t.Fatal("ctrl+a l should focus the detail panel in a vertical layout")
+	}
+	if shiftApp.layout.FocusedDetails() != prefixApp.layout.FocusedDetails() ||
+		shiftApp.layout.FocusIndex() != prefixApp.layout.FocusIndex() {
+		t.Fatalf("prefix-nav and shift+arrow disagree: prefix(details=%v idx=%d) shift(details=%v idx=%d)",
+			prefixApp.layout.FocusedDetails(), prefixApp.layout.FocusIndex(),
+			shiftApp.layout.FocusedDetails(), shiftApp.layout.FocusIndex())
+	}
+	if got := prefixFE.recordedStdin(); len(got) != 0 {
+		t.Fatalf("prefix-nav leaked bytes to shell: %q", got)
+	}
+	if got := shiftFE.recordedStdin(); len(got) != 0 {
+		t.Fatalf("shift+right leaked bytes to shell: %q", got)
+	}
+}
+
+// TestTerminalPrefixNavAcceptsShiftArrow drives ctrl+a shift+up end to end:
+// holding shift through the prefix must move split focus, not be swallowed by
+// nav mode's default arm. Nav mode never consults IsCaptured, so the pane (not
+// the trie) is what has to recognise the shift+arrow spelling.
+func TestTerminalPrefixNavAcceptsShiftArrow(t *testing.T) {
+	a := newTestApp()
+	model, _ := a.update(tea.WindowSizeMsg{Width: 100, Height: 40})
+	a = drainModel(t, model)
+
+	fe := newFakeExecutor()
+	fe.readStdin = true
+	sess := openTestTerminal(t, &a, "exec:navshiftup", fe)
+	defer sess.Close()
+	<-fe.streamStarted
+
+	if _, ok := a.layout.FocusedPane().(*ui.TerminalPane); !ok {
+		t.Fatal("precondition: live terminal pane should be focused")
+	}
+
+	model, _ = a.update(tea.KeyPressMsg{Code: 'a', Mod: tea.ModCtrl})
+	a = drainModel(t, model)
+	// Vertical (default) orientation: shift+up → focus-up → FocusPrev.
+	model, _ = a.update(tea.KeyPressMsg{Code: tea.KeyUp, Mod: tea.ModShift})
+	a = drainModel(t, model)
+
+	if _, ok := a.layout.FocusedPane().(*ui.TerminalPane); ok {
+		t.Fatal("ctrl+a shift+up should have moved focus off the terminal pane")
+	}
+	if got := fe.recordedStdin(); len(got) != 0 {
+		t.Fatalf("ctrl+a shift+up leaked bytes to shell: %q", got)
 	}
 }
 

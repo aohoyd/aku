@@ -230,6 +230,85 @@ func TestTerminalPane_HandlePaste(t *testing.T) {
 	}
 }
 
+// TestTerminalPane_BlurredPaneRefusesInput pins the focus guard on both input
+// entry points. The App dispatches keys on the focused SPLIT (focusIdx) and
+// cannot see focusTarget, so a terminal split whose detail panel took input
+// focus would otherwise keep writing to the live shell after reconcileFocus
+// blurred it — keystrokes disappearing into a container while the pane shows no
+// cursor. handled=false lets the key fall through to the App's own handling.
+func TestTerminalPane_BlurredPaneRefusesInput(t *testing.T) {
+	p := NewTerminalPane("t", "", 40, 10)
+	p.Focus()
+
+	// Sanity: a focused pane consumes the key and produces shell bytes.
+	handled, toShell, cmd := p.HandleKey(tea.KeyPressMsg{Code: 'a', Text: "a"}, "ctrl+a", nil)
+	if !handled || !bytes.Equal(toShell, []byte("a")) || cmd != PaneCmdNone {
+		t.Fatalf("focused: handled=%v toShell=%q cmd=%v, want true/%q/none", handled, toShell, cmd, "a")
+	}
+
+	p.Blur()
+
+	handled, toShell, cmd = p.HandleKey(tea.KeyPressMsg{Code: 'a', Text: "a"}, "ctrl+a", nil)
+	if handled || toShell != nil || cmd != PaneCmdNone {
+		t.Fatalf("blurred: handled=%v toShell=%q cmd=%v, want false/nil/none", handled, toShell, cmd)
+	}
+	// The prefix must not flip a blurred pane into nav mode either — it belongs to
+	// whoever holds input focus.
+	handled, _, _ = p.HandleKey(tea.KeyPressMsg{Code: 'a', Mod: tea.ModCtrl}, "ctrl+a", nil)
+	if handled {
+		t.Fatal("blurred pane consumed the prefix key")
+	}
+	if got := p.HandlePaste("abc"); got != nil {
+		t.Fatalf("blurred paste = %q, want nil", got)
+	}
+
+	// Refocusing restores both paths.
+	p.Focus()
+	if handled, toShell, _ = p.HandleKey(tea.KeyPressMsg{Code: 'a', Text: "a"}, "ctrl+a", nil); !handled || !bytes.Equal(toShell, []byte("a")) {
+		t.Fatalf("refocused: handled=%v toShell=%q, want true/%q", handled, toShell, "a")
+	}
+	if got := p.HandlePaste("abc"); !bytes.Equal(got, []byte("abc")) {
+		t.Fatalf("refocused paste = %q, want %q", got, "abc")
+	}
+}
+
+// TestTerminalPane_NavAcceptsShiftArrows pins the shift+arrow spellings in nav
+// mode. Holding shift through the prefix (ctrl+a shift+up) is the natural way to
+// type the global shift+arrow focus moves; before these aliases the key hit the
+// switch's default arm and was silently consumed, so the pane appeared to ignore
+// it entirely.
+func TestTerminalPane_NavAcceptsShiftArrows(t *testing.T) {
+	cases := []struct {
+		code rune
+		want PaneCommand
+	}{
+		{tea.KeyUp, PaneCmdFocusUp},
+		{tea.KeyDown, PaneCmdFocusDown},
+		{tea.KeyLeft, PaneCmdFocusLeft},
+		{tea.KeyRight, PaneCmdFocusRight},
+	}
+	for _, tc := range cases {
+		p := NewTerminalPane("t", "", 40, 10)
+		p.Focus()
+
+		if handled, _, _ := p.HandleKey(ctrl('a'), "ctrl+a", nil); !handled {
+			t.Fatal("prefix not consumed")
+		}
+
+		key := tea.KeyPressMsg{Code: tc.code, Mod: tea.ModShift}
+		handled, toShell, cmd := p.HandleKey(key, "ctrl+a", nil)
+		if !handled || toShell != nil {
+			t.Fatalf("%s: handled=%v toShell=%q, want true/nil", key.String(), handled, toShell)
+		}
+		if cmd != tc.want {
+			t.Fatalf("%s: cmd = %v, want %v", key.String(), cmd, tc.want)
+		}
+		if p.mode != modeTyping {
+			t.Fatalf("%s: mode should return to typing", key.String())
+		}
+	}
+}
+
 func TestTerminalPane_PrefixEntersNavThenFocusRight(t *testing.T) {
 	p := NewTerminalPane("t", "", 40, 10)
 	p.Focus()

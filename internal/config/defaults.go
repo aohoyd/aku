@@ -26,6 +26,7 @@ func DefaultBindings() []Binding {
 			{Key: "f", Help: "port-forwards", Command: "goto-portforwards"},
 			{Key: "H", Help: "helm", Command: "goto-helmreleases"},
 			{Key: "i", Help: "ingresses", Command: "goto-ingresses"},
+			{Key: "I", Help: "issues", Command: "goto-issues"},
 			{Key: "P", Help: "pvc", Command: "goto-pvc"},
 			{Key: "X", Help: "context", Command: "context-picker"},
 			{Key: "x", Help: "pane context", Command: "goto-contexts"},
@@ -45,6 +46,7 @@ func DefaultBindings() []Binding {
 			{Key: "f", Help: "port-forwards", Command: "split-portforwards"},
 			{Key: "H", Help: "helm", Command: "split-helmreleases"},
 			{Key: "i", Help: "ingresses", Command: "split-ingresses"},
+			{Key: "I", Help: "issues", Command: "split-issues"},
 			{Key: "P", Help: "pvc", Command: "split-pvc"},
 			{Key: "x", Help: "contexts", Command: "split-contexts"},
 			{Key: "enter", Help: "split children", Command: "split-children"},
@@ -107,6 +109,12 @@ func DefaultBindings() []Binding {
 			{Key: "N", Help: "by namespace", Command: "sort-NAMESPACE"},
 			{Key: "a", Help: "by age", Command: "sort-AGE"},
 			{Key: "s", Help: "by status", Command: "sort-STATUS"},
+			// Shift-for-the-second-claimant, as with g i / g I: lowercase "s" is
+			// already status, and without this entry the issues queue's default
+			// SEVERITY order is one-way — sorting by NAME or AGE could never be
+			// undone (and S s is an inert no-op there, since the queue has no
+			// STATUS column).
+			{Key: "S", Help: "by severity", Command: "sort-SEVERITY", For: []string{"issues"}},
 			{Key: "k", Help: "by kind", Command: "sort-KIND", For: []string{"helmmanifest"}},
 		}},
 
@@ -137,8 +145,11 @@ func DefaultBindings() []Binding {
 		// (routeTerminalKey intercepts before the trie). These bindings therefore
 		// govern an EXITED terminal pane (a frozen, closeable split) and drive the
 		// statusbar/help hints for any focused terminal. They reuse the same
-		// command strings the prefix-nav commands map to, so the two paths stay in
-		// lockstep. close-current-panel / toggle-zoom / focus moves are already
+		// command strings prefix-nav dispatches (routeTerminalKey runs
+		// focus-{left,right,up,down} for ctrl+a h/l/k/j, exactly as the captured
+		// shift+arrow bindings do), so the two paths stay in lockstep —
+		// orientation-aware, and able to reach the detail panel.
+		// close-current-panel / toggle-zoom / focus moves are already
 		// bound globally; these scope entries make them discoverable in help and
 		// give the exited pane its own visible hint group.
 		{Key: "ctrl+w", Help: "close", Command: "close-current-panel", Scope: "terminal", Visible: true},

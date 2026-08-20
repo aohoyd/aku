@@ -15,6 +15,14 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
+var (
+	_ plugin.ResourcePlugin    = (*Plugin)(nil)
+	_ plugin.DrillDowner       = (*Plugin)(nil)
+	_ plugin.HealthReporter    = (*Plugin)(nil)
+	_ plugin.HealthReasoner    = (*Plugin)(nil)
+	_ plugin.HealthCategorizer = (*Plugin)(nil)
+)
+
 var gvr = workload.NodesGVR
 
 // Plugin implements plugin.ResourcePlugin and plugin.DrillDowner for Kubernetes Nodes.
@@ -156,6 +164,89 @@ func (p *Plugin) DrillDown(cl plugin.Cluster, obj *unstructured.Unstructured) (p
 	store.Subscribe(workload.PodsGVR, "") // all-namespaces
 	pods := workload.FindPodsByNodeName(store, obj.GetName())
 	return pp, pods
+}
+
+// RowHealth reports the health of a Node row for table tinting. A Ready
+// condition that is not "True" — including "Unknown" and a missing condition,
+// both of which nodeReadyStatus collapses to "Unknown" — is Error; an otherwise
+// Ready node under memory, disk or PID pressure is a transitional Warning.
+//
+// A cordoned node (spec.unschedulable) is deliberately Healthy and is not even
+// consulted here: cordoning is an intentional admin action — draining for
+// maintenance, moving workloads off a node — not a failure, and tinting it
+// would train the eye to ignore the tint on nodes that are genuinely broken. A
+// node that is both cordoned AND NotReady still reports Error, because the
+// Ready check is the only thing that decides Error.
+func (p *Plugin) RowHealth(obj *unstructured.Unstructured) plugin.Health {
+	if nodeReadyStatus(obj) != "Ready" {
+		return plugin.Error
+	}
+	if nodePressure(obj) != "" {
+		return plugin.Warning
+	}
+	return plugin.Healthy
+}
+
+// HealthReason implements plugin.HealthReasoner, naming the failing condition
+// type: "NotReady"/"Unknown" for the Ready condition, else the pressure
+// condition that tripped. It switches on RowHealth rather than re-deriving the
+// classification, so the two can never disagree about whether a node is broken.
+func (p *Plugin) HealthReason(obj *unstructured.Unstructured) string {
+	switch p.RowHealth(obj) {
+	case plugin.Error:
+		return nodeReadyStatus(obj) // "NotReady" or "Unknown"
+	case plugin.Warning:
+		return nodePressure(obj)
+	default:
+		return ""
+	}
+}
+
+// HealthCategory implements plugin.HealthCategorizer. It mirrors HealthReason's
+// switch on RowHealth exactly — same shape, same default — so the three can
+// never disagree about whether a node is broken.
+//
+// Both non-Healthy verdicts fold into the one node category, including the
+// Warning pressure case. That is deliberate rather than an omission: the
+// taxonomy has no pressure family, and inventing one would add a category with
+// no detector of its own behind it. The pressure condition still shows in the
+// REASON column, which is where the distinction is actually useful; the
+// category exists only so the queue can fold and re-anchor rows, and a node
+// oscillating between MemoryPressure and NotReady should keep one row rather
+// than destroying and rebuilding it.
+func (p *Plugin) HealthCategory(obj *unstructured.Unstructured) plugin.Category {
+	switch p.RowHealth(obj) {
+	case plugin.Error, plugin.Warning:
+		return plugin.CategoryNodeNotReady
+	default:
+		return ""
+	}
+}
+
+// nodePressure returns the type of the first pressure condition reporting
+// "True", or "" when the node reports no pressure. The pressure types are
+// walked in a fixed order rather than in status.conditions[] order so the
+// reported reason stays stable across informer updates that reshuffle the slice.
+func nodePressure(obj *unstructured.Unstructured) string {
+	conditions, found, err := unstructured.NestedSlice(obj.Object, "status", "conditions")
+	if err != nil || !found {
+		return ""
+	}
+	for _, want := range []string{"MemoryPressure", "DiskPressure", "PIDPressure"} {
+		for _, c := range conditions {
+			cMap, ok := c.(map[string]any)
+			if !ok {
+				continue
+			}
+			if cType, _ := cMap["type"].(string); cType != want {
+				continue
+			}
+			if status, _ := cMap["status"].(string); status == "True" {
+				return want
+			}
+		}
+	}
+	return ""
 }
 
 // nodeReadyStatus extracts the Ready condition status from a node object.
