@@ -765,19 +765,37 @@ func (a App) executeCommand(command string) (tea.Model, tea.Cmd) {
 			if p.Name() == "helmreleases" {
 				resource = "helm release"
 			}
+			// A Sourcer pane (the `all` table) may hold a pod and a deployment
+			// in one selection, so the per-row label carries each target's own
+			// resource and the headline says "resources".
+			_, proxied := p.(plugin.Sourcer)
+			if proxied {
+				resource = "resources"
+			}
 			var names []string
 			for _, obj := range objs {
-				if p.IsClusterScoped() {
-					names = append(names, obj.GetName())
-				} else {
-					names = append(names, obj.GetNamespace()+"/"+obj.GetName())
+				t, ok := deleteTargetFor(p, obj)
+				if !ok {
+					continue
 				}
+				label := t.obj.GetName()
+				if !t.clusterScoped {
+					label = t.obj.GetNamespace() + "/" + label
+				}
+				if proxied {
+					label = t.gvr.Resource + " " + label
+				}
+				names = append(names, label)
+			}
+			if len(names) == 0 {
+				a.notify.Add(notify.LevelError, "delete: selected rows have no source object", a.contextFor(focused), "delete")
+				return a, nil
 			}
 			nameList := strings.Join(names, "\n  ")
 			if len(names) > 20 {
 				nameList = strings.Join(names[:20], "\n  ") + fmt.Sprintf("\n  ... and %d more", len(names)-20)
 			}
-			msg := fmt.Sprintf("Delete %d %s?\n\n  %s", len(objs), resource, nameList)
+			msg := fmt.Sprintf("Delete %d %s?\n\n  %s", len(names), resource, nameList)
 			a.pendingDelete = objs
 			a.confirmDialog = ui.NewConfirmDialog(msg, a.width)
 			a.activeOverlay = overlayConfirm
@@ -790,15 +808,20 @@ func (a App) executeCommand(command string) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		p := focused.Plugin()
-		resource := p.GVR().Resource
+		t, ok := deleteTargetFor(p, selected)
+		if !ok {
+			a.notify.Add(notify.LevelError, "delete: row has no source object", a.contextFor(focused), "delete")
+			return a, nil
+		}
+		resource := t.gvr.Resource
 		if p.Name() == "helmreleases" {
 			resource = "helm release"
 		}
 		var msg string
-		if p.IsClusterScoped() {
-			msg = fmt.Sprintf("Delete %s %s?", resource, selected.GetName())
+		if t.clusterScoped {
+			msg = fmt.Sprintf("Delete %s %s?", resource, t.obj.GetName())
 		} else {
-			msg = fmt.Sprintf("Delete %s %s/%s?", resource, selected.GetNamespace(), selected.GetName())
+			msg = fmt.Sprintf("Delete %s %s/%s?", resource, t.obj.GetNamespace(), t.obj.GetName())
 		}
 		a.pendingDelete = []*unstructured.Unstructured{selected}
 		a.confirmDialog = ui.NewConfirmDialog(msg, a.width)
@@ -931,6 +954,17 @@ func (a App) executeCommand(command string) (tea.Model, tea.Cmd) {
 				return a, nil
 			}
 			return a, helm.EditValuesCmd(hc, name, ns)
+		}
+		// A Sourcer pane (the `all` table) edits the real object behind the
+		// row; any other synthetic (_ktui) row has nothing on the server to
+		// edit and the key is inert.
+		if sr, ok := focused.Plugin().(plugin.Sourcer); ok {
+			src, srcObj, ok := sr.Source(selected)
+			if !ok {
+				a.notify.Add(notify.LevelError, "edit: row has no source object", a.contextFor(focused), "edit")
+				return a, nil
+			}
+			return a, k8s.EditCmd(editCl.Client().Dynamic, src.GVR(), src.IsClusterScoped(), srcObj)
 		}
 		if focused.Plugin().GVR().Group == "_ktui" {
 			return a, nil
@@ -1596,7 +1630,7 @@ func (a App) openExecTerminal(client *k8s.Client, podName, containerName, ns, ct
 // Starting-state choice: a static placeholder line rather than an animated
 // spinner. It is robust (no extra tick wiring), and real shell bytes overwrite
 // it once they flow.
-func (a App) openDebugTerminal(client *k8s.Client, podName, containerName, ns, ctxName, image string, command []string, privileged bool) (tea.Model, tea.Cmd) {
+func (a App) openDebugTerminal(client *k8s.Client, podName, containerName, ns, ctxName, image string, command []string, privileged, runAsRoot bool) (tea.Model, tea.Cmd) {
 	a.termSeq++
 	id := fmt.Sprintf("debug:%s/%s:%d", ns, podName, a.termSeq)
 
@@ -1622,7 +1656,7 @@ func (a App) openDebugTerminal(client *k8s.Client, podName, containerName, ns, c
 	a.syncPaneFooters()
 	a.syncTerminalSizes()
 
-	return a, debugPreflightCmd(preflightCtx, id, client, podName, containerName, ns, image, command, privileged)
+	return a, debugPreflightCmd(preflightCtx, id, client, podName, containerName, ns, image, command, privileged, runAsRoot)
 }
 
 // openNodeDebugTerminal opens an embedded terminal pane for a node-debug pod.
@@ -1660,9 +1694,9 @@ func (a App) openNodeDebugTerminal(client *k8s.Client, nodeName, image string, c
 
 // debugPreflightCmd runs the ephemeral pod-debug pre-flight off the UI goroutine
 // and reports its result as a DebugReadyMsg keyed by the pane id.
-func debugPreflightCmd(ctx context.Context, id string, client *k8s.Client, podName, containerName, ns, image string, command []string, privileged bool) tea.Cmd {
+func debugPreflightCmd(ctx context.Context, id string, client *k8s.Client, podName, containerName, ns, image string, command []string, privileged, runAsRoot bool) tea.Cmd {
 	return func() tea.Msg {
-		dbgCtr, err := k8s.PrepareEphemeralDebug(ctx, client, podName, ns, containerName, image, command, privileged, nil)
+		dbgCtr, err := k8s.PrepareEphemeralDebug(ctx, client, podName, ns, containerName, image, command, privileged, runAsRoot, nil)
 		return msgs.DebugReadyMsg{
 			ID:            id,
 			PodName:       podName,
@@ -2965,8 +2999,21 @@ func (a App) executeDelete(targets []*unstructured.Unstructured, force bool) (te
 		a.notify.Add(notify.LevelError, "delete: not available in manifest mode", a.contextFor(focused), "delete")
 		return a, nil
 	}
-	gvr := p.GVR()
-	clusterScoped := p.IsClusterScoped()
+	// Resolve the (gvr, scope, object) per target BEFORE the closure: a Sourcer
+	// pane proxies real objects of several kinds, and plugin.Sourcer may only
+	// be consulted on the update goroutine. A row with no source is dropped
+	// here rather than sent against the synthetic GVR.
+	resolved := make([]deleteTarget, 0, len(targets))
+	for _, obj := range targets {
+		if t, ok := deleteTargetFor(p, obj); ok {
+			resolved = append(resolved, t)
+		}
+	}
+	if len(resolved) == 0 {
+		a.notify.Add(notify.LevelError, "delete: selected rows have no source object", a.contextFor(focused), "delete")
+		return a, nil
+	}
+	n = len(resolved)
 
 	return a, func() tea.Msg {
 		opts := metav1.DeleteOptions{}
@@ -2975,31 +3022,55 @@ func (a App) executeDelete(targets []*unstructured.Unstructured, force bool) (te
 		}
 		var errs []string
 		var firstErr error
-		for _, obj := range targets {
+		for _, t := range resolved {
 			var err error
-			if clusterScoped {
-				err = client.Dynamic.Resource(gvr).Delete(context.Background(), obj.GetName(), opts)
+			if t.clusterScoped {
+				err = client.Dynamic.Resource(t.gvr).Delete(context.Background(), t.obj.GetName(), opts)
 			} else {
-				err = client.Dynamic.Resource(gvr).Namespace(obj.GetNamespace()).Delete(context.Background(), obj.GetName(), opts)
+				err = client.Dynamic.Resource(t.gvr).Namespace(t.obj.GetNamespace()).Delete(context.Background(), t.obj.GetName(), opts)
 			}
 			if err != nil {
 				if firstErr == nil {
 					firstErr = err
 				}
-				errs = append(errs, obj.GetName()+": "+err.Error())
+				errs = append(errs, t.obj.GetName()+": "+err.Error())
 			}
 		}
 		if len(errs) > 0 {
 			if n == 1 {
-				return msgs.ActionResultMsg{Err: fmt.Errorf("delete %s: %w", targets[0].GetName(), firstErr)}
+				return msgs.ActionResultMsg{Err: fmt.Errorf("delete %s: %w", resolved[0].obj.GetName(), firstErr)}
 			}
 			return msgs.ActionResultMsg{Err: fmt.Errorf("bulk delete: %d/%d failed: %s", len(errs), n, strings.Join(errs, "; "))}
 		}
 		if n == 1 {
-			return msgs.ActionResultMsg{ActionID: "delete:" + targets[0].GetName()}
+			return msgs.ActionResultMsg{ActionID: "delete:" + resolved[0].obj.GetName()}
 		}
 		return msgs.ActionResultMsg{ActionID: fmt.Sprintf("delete:%d-resources", n)}
 	}
+}
+
+// deleteTarget is one object a k8s delete will be issued for, with the GVR and
+// scope the request is made against.
+type deleteTarget struct {
+	gvr           schema.GroupVersionResource
+	clusterScoped bool
+	obj           *unstructured.Unstructured
+}
+
+// deleteTargetFor resolves the API object behind a row of pane plugin p. For an
+// ordinary plugin that is the row itself against p's own GVR; for a
+// plugin.Sourcer (the `all` table) it is the proxied object against ITS kind's
+// GVR, resolved per row because one selection may mix kinds. ok is false only
+// for a Sourcer row with no resolvable source.
+func deleteTargetFor(p plugin.ResourcePlugin, obj *unstructured.Unstructured) (deleteTarget, bool) {
+	if sr, ok := p.(plugin.Sourcer); ok {
+		src, srcObj, ok := sr.Source(obj)
+		if !ok {
+			return deleteTarget{}, false
+		}
+		return deleteTarget{gvr: src.GVR(), clusterScoped: src.IsClusterScoped(), obj: srcObj}, true
+	}
+	return deleteTarget{gvr: p.GVR(), clusterScoped: p.IsClusterScoped(), obj: obj}, true
 }
 
 func (a App) handleSort(column string) (tea.Model, tea.Cmd) {
@@ -3032,6 +3103,7 @@ func (a App) handleDebug(privileged bool) (tea.Model, tea.Cmd) {
 	if a.config != nil {
 		command = a.config.DebugCommand()
 	}
+	runAsRoot := a.config != nil && a.config.DebugRunAsRoot()
 
 	pluginName := focused.Plugin().Name()
 
@@ -3063,6 +3135,7 @@ func (a App) handleDebug(privileged bool) (tea.Model, tea.Cmd) {
 		msg := fmt.Sprintf("Debug pod %s/%s with privileged container?\n\nThis creates an ephemeral container with elevated privileges.", ns, podName)
 		a.pendingDebug = &pendingDebugAction{
 			privileged:    true,
+			runAsRoot:     runAsRoot,
 			podName:       podName,
 			containerName: containerName,
 			namespace:     ns,
@@ -3074,7 +3147,7 @@ func (a App) handleDebug(privileged bool) (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 
-	return a.openDebugTerminal(debugClient, podName, containerName, ns, ctxName, image, command, false)
+	return a.openDebugTerminal(debugClient, podName, containerName, ns, ctxName, image, command, false, runAsRoot)
 }
 
 // executePendingDebug runs a debug action that was confirmed by the user. Both
@@ -3095,7 +3168,7 @@ func (a App) executePendingDebug(dbg *pendingDebugAction) (tea.Model, tea.Cmd) {
 	if dbg.nodeMode {
 		return a.openNodeDebugTerminal(client, dbg.nodeName, dbg.image, dbg.command)
 	}
-	return a.openDebugTerminal(client, dbg.podName, dbg.containerName, dbg.namespace, client.Context, dbg.image, dbg.command, dbg.privileged)
+	return a.openDebugTerminal(client, dbg.podName, dbg.containerName, dbg.namespace, client.Context, dbg.image, dbg.command, dbg.privileged, dbg.runAsRoot)
 }
 
 func (a App) handleSearchSubmitted(msg msgs.SearchSubmittedMsg) (tea.Model, tea.Cmd) {

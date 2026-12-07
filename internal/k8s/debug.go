@@ -41,7 +41,23 @@ func generateDebugName(prefix string) string {
 }
 
 // buildEphemeralContainer creates an EphemeralContainer spec for debugging.
-func buildEphemeralContainer(name, image string, command []string, targetContainer string, privileged bool) corev1.EphemeralContainer {
+//
+// The security context is never nil. A non-privileged container gets
+// CAP_SYS_PTRACE — the same thing `kubectl debug`'s general profile adds —
+// because without it the shared PID namespace a targetContainer buys is close to
+// useless: the target's processes are visible, but reading another process's
+// `/proc/<pid>/root` (the only route into the target's filesystem) fails the
+// kernel's ptrace access check whenever the target is non-dumpable, which every
+// image that starts as root and drops privileges is. A privileged container
+// already holds every capability, so it is left as plain `privileged: true`.
+//
+// runAsRoot pins uid 0 explicitly (runAsUser: 0 AND runAsNonRoot: false, since a
+// pod-level runAsNonRoot would otherwise still reject the container). An
+// ephemeral container inherits the pod's securityContext, so on a pod running
+// as an app user the debug shell is that user too and cannot read anything the
+// user cannot; this is the override. It is orthogonal to privileged: a
+// privileged container running as uid 1000 is still uid 1000.
+func buildEphemeralContainer(name, image string, command []string, targetContainer string, privileged, runAsRoot bool) corev1.EphemeralContainer {
 	ec := corev1.EphemeralContainer{
 		EphemeralContainerCommon: corev1.EphemeralContainerCommon{
 			Name:    name,
@@ -52,9 +68,17 @@ func buildEphemeralContainer(name, image string, command []string, targetContain
 		},
 		TargetContainerName: targetContainer,
 	}
+	sc := &corev1.SecurityContext{}
 	if privileged {
-		ec.SecurityContext = &corev1.SecurityContext{Privileged: new(true)}
+		sc.Privileged = new(true)
+	} else {
+		sc.Capabilities = &corev1.Capabilities{Add: []corev1.Capability{"SYS_PTRACE"}}
 	}
+	if runAsRoot {
+		sc.RunAsUser = new(int64(0))
+		sc.RunAsNonRoot = new(false)
+	}
+	ec.SecurityContext = sc
 	return ec
 }
 
@@ -118,9 +142,9 @@ func buildDebugNodePod(name, nodeName, image string, command []string, privilege
 // onStatus, when non-nil, is invoked with human-readable progress strings
 // ("Waiting for container...") so callers driving a spinner can surface them; it
 // is a no-op for the embedded-terminal path (which shows its own placeholder).
-func PrepareEphemeralDebug(ctx context.Context, client *Client, podName, namespace, targetContainer, image string, command []string, privileged bool, onStatus func(string)) (debugContainerName string, err error) {
+func PrepareEphemeralDebug(ctx context.Context, client *Client, podName, namespace, targetContainer, image string, command []string, privileged, runAsRoot bool, onStatus func(string)) (debugContainerName string, err error) {
 	debugName := generateDebugName("debugger")
-	ec := buildEphemeralContainer(debugName, image, command, targetContainer, privileged)
+	ec := buildEphemeralContainer(debugName, image, command, targetContainer, privileged, runAsRoot)
 
 	pod, err := client.Typed.CoreV1().Pods(namespace).Get(ctx, podName, metav1.GetOptions{})
 	if err != nil {

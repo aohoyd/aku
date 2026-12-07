@@ -171,6 +171,21 @@ type EventSubject interface {
 	EventSubject(obj *unstructured.Unstructured) (gvr schema.GroupVersionResource, name string, ok bool)
 }
 
+// Sourcer is an OPTIONAL interface for synthetic plugins whose rows stand for a
+// real object of another kind — the `all` table, whose row is a Pod or a
+// Deployment wearing a `_ktui/v1/all` wrapper. Source returns the owning plugin
+// and the live object a row proxies, so MUTATING commands (delete, edit) act on
+// that object: without it the app would issue the request against the synthetic
+// GVR, which names no API resource, and the only honest fallback is to refuse.
+//
+// Targets in one pane may be heterogeneous (a pod and a deployment selected
+// together), so callers must resolve per row, never once per pane. ok is false
+// for a row whose source cannot be determined (a malformed or missing
+// back-reference); callers must then skip the row rather than guess.
+type Sourcer interface {
+	Source(obj *unstructured.Unstructured) (ResourcePlugin, *unstructured.Unstructured, bool)
+}
+
 // Detector is an OPTIONAL interface for plugins whose problems need
 // cross-object lookups — does the Secret this pod names actually exist? does
 // this Service select any ready pod? — or that can report more than one problem

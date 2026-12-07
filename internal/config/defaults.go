@@ -27,6 +27,7 @@ func DefaultBindings() []Binding {
 			{Key: "H", Help: "helm", Command: "goto-helmreleases"},
 			{Key: "i", Help: "ingresses", Command: "goto-ingresses"},
 			{Key: "I", Help: "issues", Command: "goto-issues"},
+			{Key: "a", Help: "all", Command: "goto-all"},
 			{Key: "P", Help: "pvc", Command: "goto-pvc"},
 			{Key: "X", Help: "context", Command: "context-picker"},
 			{Key: "x", Help: "pane context", Command: "goto-contexts"},
@@ -47,6 +48,7 @@ func DefaultBindings() []Binding {
 			{Key: "H", Help: "helm", Command: "split-helmreleases"},
 			{Key: "i", Help: "ingresses", Command: "split-ingresses"},
 			{Key: "I", Help: "issues", Command: "split-issues"},
+			{Key: "a", Help: "all", Command: "split-all"},
 			{Key: "P", Help: "pvc", Command: "split-pvc"},
 			{Key: "x", Help: "contexts", Command: "split-contexts"},
 			{Key: "enter", Help: "split children", Command: "split-children"},
@@ -115,7 +117,9 @@ func DefaultBindings() []Binding {
 			// undone (and S s is an inert no-op there, since the queue has no
 			// STATUS column).
 			{Key: "S", Help: "by severity", Command: "sort-SEVERITY", For: []string{"issues"}},
-			{Key: "k", Help: "by kind", Command: "sort-KIND", For: []string{"helmmanifest"}},
+			// The all view's DefaultSort is KIND, so like SEVERITY above it needs
+			// a bound sort-KIND or the default grouping could never be restored.
+			{Key: "k", Help: "by kind", Command: "sort-KIND", For: []string{"helmmanifest", "all"}},
 		}},
 
 		// ── Details scope ──

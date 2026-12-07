@@ -14,6 +14,11 @@ import (
 type DebugConfig struct {
 	Image   string   `yaml:"image,omitempty"`
 	Command []string `yaml:"command,omitempty"`
+	// RunAsRoot forces the debug container's securityContext to uid 0
+	// (runAsUser: 0, runAsNonRoot: false), overriding a pod-level runAsUser
+	// the ephemeral container would otherwise inherit. Off by default: some
+	// admission policies reject it.
+	RunAsRoot bool `yaml:"runAsRoot,omitempty"`
 }
 
 // ExecConfig holds configuration for exec into containers.
@@ -153,6 +158,9 @@ func (c *Config) DebugImage() string {
 	}
 	return "busybox:latest"
 }
+
+// DebugRunAsRoot reports whether debug containers should be forced to uid 0.
+func (c *Config) DebugRunAsRoot() bool { return c.Debug.RunAsRoot }
 
 // DebugCommand returns the configured debug command, defaulting to ["sh"].
 func (c *Config) DebugCommand() []string {

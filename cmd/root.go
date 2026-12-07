@@ -18,6 +18,7 @@ import (
 	"github.com/aohoyd/aku/internal/msgs"
 	"github.com/aohoyd/aku/internal/notify"
 	"github.com/aohoyd/aku/internal/plugin"
+	"github.com/aohoyd/aku/internal/plugins/all"
 	"github.com/aohoyd/aku/internal/plugins/apiresources"
 	"github.com/aohoyd/aku/internal/plugins/certificatesigningrequests"
 	"github.com/aohoyd/aku/internal/plugins/clusterrolebindings"
@@ -531,6 +532,9 @@ func run(cmd *cobra.Command, args []string) error {
 
 	// Issues (synthetic view aggregating every kind's existing RowHealth signal).
 	plugin.Register(issues.New())
+
+	// All (synthetic `kubectl get all` view over the workload kinds' caches).
+	plugin.Register(all.New())
 
 	// Helm -- always create the resolver so runtime SetChartRef mutations are visible.
 	if cfg.Charts == nil {

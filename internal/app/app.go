@@ -63,6 +63,7 @@ const (
 type pendingDebugAction struct {
 	nodeMode      bool     // true for node debug
 	privileged    bool     // true for privileged ephemeral container
+	runAsRoot     bool     // pin the ephemeral container to uid 0 (config debug.runAsRoot)
 	nodeName      string   // node name (node mode)
 	podName       string   // pod name (pod/container mode)
 	containerName string   // container name (pod/container mode)

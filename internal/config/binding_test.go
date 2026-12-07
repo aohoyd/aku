@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -626,6 +627,53 @@ func TestDefaultBindings_IssuesChordEntries(t *testing.T) {
 			t.Errorf("%s I: want help %q, got %q", tc.chord, "issues", found[0].Help)
 		}
 	}
+}
+
+func TestDefaultBindings_AllChordEntries(t *testing.T) {
+	bindings := DefaultBindings()
+
+	for _, tc := range []struct{ chord, command string }{
+		{"g", "goto-all"},
+		{"o", "split-all"},
+	} {
+		chord := findChord(bindings, tc.chord)
+		if chord == nil {
+			t.Fatalf("no %q chord in default bindings", tc.chord)
+		}
+		var found []Binding
+		for _, b := range chord.Keys {
+			if b.Key == "a" {
+				found = append(found, b)
+			}
+		}
+		if len(found) != 1 {
+			t.Fatalf("%s chord: want exactly one \"a\" entry, got %d", tc.chord, len(found))
+		}
+		if found[0].Command != tc.command {
+			t.Errorf("%s a: want command %q, got %q", tc.chord, tc.command, found[0].Command)
+		}
+		if found[0].Help != "all" {
+			t.Errorf("%s a: want help %q, got %q", tc.chord, "all", found[0].Help)
+		}
+	}
+}
+
+// The all view's DefaultSort is KIND; without a sort-KIND bound for it the
+// default kind grouping is one-way, exactly as SEVERITY would be for issues.
+func TestDefaultBindings_SortChordKindCoversAll(t *testing.T) {
+	chord := findChord(DefaultBindings(), "S")
+	if chord == nil {
+		t.Fatal("no \"S\" sort chord in default bindings")
+	}
+	for _, b := range chord.Keys {
+		if b.Command == "sort-KIND" {
+			if !slices.Contains(b.For, "all") {
+				t.Errorf("sort-KIND For = %v, want it to include \"all\"", b.For)
+			}
+			return
+		}
+	}
+	t.Fatal("no sort-KIND entry in the \"S\" chord")
 }
 
 // The issues queue's DefaultSort is SEVERITY, and sort-<COLUMN> is a generic

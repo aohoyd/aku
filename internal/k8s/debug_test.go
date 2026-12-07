@@ -15,7 +15,7 @@ import (
 )
 
 func TestBuildEphemeralContainer(t *testing.T) {
-	ec := buildEphemeralContainer("debugger-abc12", "busybox:latest", []string{"sh"}, "mycontainer", false)
+	ec := buildEphemeralContainer("debugger-abc12", "busybox:latest", []string{"sh"}, "mycontainer", false, false)
 	if ec.Name != "debugger-abc12" {
 		t.Fatal("wrong name")
 	}
@@ -28,18 +28,44 @@ func TestBuildEphemeralContainer(t *testing.T) {
 	if !ec.Stdin || !ec.TTY {
 		t.Fatal("stdin/tty not set")
 	}
-	if ec.SecurityContext != nil {
-		t.Fatal("non-privileged should have nil security context")
+	sc := ec.SecurityContext
+	if sc == nil || sc.Privileged != nil {
+		t.Fatalf("non-privileged should have a security context without privileged, got %+v", sc)
+	}
+	// CAP_SYS_PTRACE is what makes /proc/<pid>/root of the target readable.
+	if sc.Capabilities == nil || len(sc.Capabilities.Add) != 1 || sc.Capabilities.Add[0] != "SYS_PTRACE" {
+		t.Fatalf("non-privileged should add SYS_PTRACE, got %+v", sc.Capabilities)
+	}
+	if sc.RunAsUser != nil || sc.RunAsNonRoot != nil {
+		t.Fatalf("runAsRoot=false must not pin the user, got %+v", sc)
 	}
 }
 
 func TestBuildEphemeralContainerPrivileged(t *testing.T) {
-	ec := buildEphemeralContainer("debugger-abc12", "busybox:latest", []string{"sh"}, "", true)
+	ec := buildEphemeralContainer("debugger-abc12", "busybox:latest", []string{"sh"}, "", true, false)
 	if ec.SecurityContext == nil || ec.SecurityContext.Privileged == nil || !*ec.SecurityContext.Privileged {
 		t.Fatal("privileged not set")
 	}
+	if ec.SecurityContext.Capabilities != nil {
+		t.Fatal("privileged already holds every capability; none should be added")
+	}
 	if ec.TargetContainerName != "" {
 		t.Fatal("target should be empty")
+	}
+}
+
+func TestBuildEphemeralContainerRunAsRoot(t *testing.T) {
+	for _, privileged := range []bool{false, true} {
+		ec := buildEphemeralContainer("debugger-abc12", "busybox:latest", []string{"sh"}, "app", privileged, true)
+		sc := ec.SecurityContext
+		if sc.RunAsUser == nil || *sc.RunAsUser != 0 {
+			t.Fatalf("privileged=%v: runAsRoot should pin runAsUser 0, got %+v", privileged, sc.RunAsUser)
+		}
+		// A pod-level runAsNonRoot: true would still reject uid 0 unless the
+		// container overrides it explicitly.
+		if sc.RunAsNonRoot == nil || *sc.RunAsNonRoot {
+			t.Fatalf("privileged=%v: runAsRoot should set runAsNonRoot false, got %+v", privileged, sc.RunAsNonRoot)
+		}
 	}
 }
 
@@ -70,7 +96,7 @@ func TestBuildDebugNodePod(t *testing.T) {
 }
 
 func TestBuildEphemeralContainerCustomCommand(t *testing.T) {
-	ec := buildEphemeralContainer("debugger-abc12", "busybox:latest", []string{"bash", "-l"}, "", false)
+	ec := buildEphemeralContainer("debugger-abc12", "busybox:latest", []string{"bash", "-l"}, "", false, false)
 	if len(ec.Command) != 2 || ec.Command[0] != "bash" || ec.Command[1] != "-l" {
 		t.Fatalf("wrong command: %v", ec.Command)
 	}
@@ -99,7 +125,7 @@ func TestGenerateDebugName(t *testing.T) {
 func TestPrepareEphemeralDebugError(t *testing.T) {
 	// No pod exists, so the GET fails and no ephemeral container is patched.
 	fakeClient := fake.NewClientset()
-	_, err := PrepareEphemeralDebug(context.Background(), &Client{Typed: fakeClient}, "nope", "default", "app", "busybox", []string{"sh"}, false, nil)
+	_, err := PrepareEphemeralDebug(context.Background(), &Client{Typed: fakeClient}, "nope", "default", "app", "busybox", []string{"sh"}, false, false, nil)
 	if err == nil {
 		t.Fatal("expected error for nonexistent pod")
 	}

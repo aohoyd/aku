@@ -19,6 +19,14 @@ var (
 	DeploymentsGVR  = schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
 	StatefulSetsGVR = schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "statefulsets"}
 	DaemonSetsGVR   = schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "daemonsets"}
+	ReplicaSetsGVR  = schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "replicasets"}
+)
+
+// The remaining `kubectl get all` kinds, single-sourced here for the `all`
+// aggregate view (internal/plugins/all), which reads buckets it does not own.
+var (
+	CronJobsGVR                 = schema.GroupVersionResource{Group: "batch", Version: "v1", Resource: "cronjobs"}
+	HorizontalPodAutoscalersGVR = schema.GroupVersionResource{Group: "autoscaling", Version: "v2", Resource: "horizontalpodautoscalers"}
 )
 
 func FindOwned(store *k8s.Store, gvr schema.GroupVersionResource, namespace string, ownerUID string) []*unstructured.Unstructured {

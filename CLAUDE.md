@@ -281,6 +281,21 @@ refresh owns, the rows come from `plugin.Populate`, and the branch is
 `st != plugin.PopulateRows`.
 Re-scanning on ANY updated GVR is deliberate (see the CPU note below); a
 `ScannedGVRs()` interface to narrow it was considered and rejected.
+The `all` plugin (`internal/plugins/all`, the `kubectl get all` table) is the
+second `ClusterPopulating` plugin and rides on this same path with no extra
+wiring: it is stateless, returns nil only when there is no store, skips a kind
+with no registered plugin BEFORE `Subscribe`, and proxies `Describe`/`YAML`/
+`EventSubject`/`DrillDown` to the owning kind through `_gvr` + `_source` exactly
+as issues does. Its row name is `<lowercased-kind>.<ns>.<name>` for the same
+name-alone drill-resolution reason as the issues row name. It additionally
+implements `plugin.Sourcer` (`Source(obj) (plugin, object, ok)`), which is how
+the app's `delete` and `edit` arms reach the REAL object: `deleteTargetFor`
+(`internal/app/commands.go`) resolves the `(gvr, scope, object)` PER ROW — a
+selection on the table may mix kinds — before the delete closure is built, drops
+rows with no source rather than issuing them against the `_ktui` GVR, and the
+edit arm checks `Sourcer` BEFORE its `_ktui` inert guard. Issues deliberately
+does not implement `Sourcer` (deleting a folded row's subject from a triage
+queue is not an obvious intent), so `ctrl+d`/`e` stay inert there.
 
 #### Identity, the row name and category families
 

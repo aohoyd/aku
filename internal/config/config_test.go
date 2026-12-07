@@ -56,6 +56,17 @@ func TestSetChartRef(t *testing.T) {
 	}
 }
 
+func TestDebugRunAsRoot(t *testing.T) {
+	c := DefaultConfig()
+	if c.DebugRunAsRoot() {
+		t.Fatal("runAsRoot must default to false")
+	}
+	c.Debug.RunAsRoot = true
+	if !c.DebugRunAsRoot() {
+		t.Fatal("runAsRoot not read from config")
+	}
+}
+
 func TestDebugCommand(t *testing.T) {
 	c := &Config{}
 	if cmd := c.DebugCommand(); len(cmd) != 1 || cmd[0] != "sh" {
